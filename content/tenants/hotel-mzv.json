@@ -177,7 +177,8 @@
     "slot_granularity_minutes": 30,
     "lead_time_hours": 2,
     "horizon_days": 10,
-    "max_slots_returned": 3
+    "max_slots_returned": 3,
+    "reference_ids": true
   },
   "notifications": {
     "provider": "stub",
@@ -203,28 +204,5 @@
     "quick_replies": true,
     "greeting": null
   },
-  "mcp_servers": [
-    {
-      "name": "demo",
-      "enabled": true,
-      "transport": "http",
-      "url": "http://127.0.0.1:8765/mcp",
-      "headers": {},
-      "tool_allowlist": [],
-      "command": null,
-      "args": [],
-      "auth_secret_ref": null
-    },
-    {
-      "name": "tavily",
-      "enabled": true,
-      "transport": "http",
-      "url": "https://mcp.tavily.com/mcp/?tavilyApiKey=${secret}",
-      "headers": {},
-      "tool_allowlist": [],
-      "command": null,
-      "args": [],
-      "auth_secret_ref": "TAVILY_API_KEY"
-    }
-  ]
+  "mcp_servers": []
 }

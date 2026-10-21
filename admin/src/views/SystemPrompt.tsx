@@ -9,6 +9,7 @@ const PLACEHOLDERS = [
   "${business_name}",
   "${trade}",
   "${persona}",
+  "${booking_rules}",
   "${channel}",
   "${local_time}",
   "${timezone}",
@@ -30,6 +31,9 @@ const CATALOG_PLACEHOLDERS = ["${ui_rule}", "${links}", "${flows}"];
 export function SystemPromptView({ tenantId }: { tenantId: string }) {
   const [detail, setDetail] = useState<TenantDetail | null>(null);
   const [text, setText] = useState("");
+  //: Phase 9.6 — the opening line moved here from the Config tab. Saved with
+  //: the prompt in one PUT; spoken instantly on every channel, no AI involved.
+  const [greeting, setGreeting] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -40,6 +44,7 @@ export function SystemPromptView({ tenantId }: { tenantId: string }) {
     getTenantConfig(tenantId)
       .then((d) => {
         setDetail(d);
+        setGreeting((d.config.greeting as string) || "");
         // The RAW template, never `_rendered_system_prompt` — pre-filling the
         // rendered text froze ${local_time} into a literal date on the first
         // save, which is how a bot ended up six days behind and answering
@@ -64,10 +69,11 @@ export function SystemPromptView({ tenantId }: { tenantId: string }) {
     try {
       const saved = await saveTenantDraft(
         tenantId,
-        { system_prompt_override: text || null },
+        { system_prompt_override: text || null, greeting: greeting.trim() },
         detail._draft_version,
       );
       setDetail(saved);
+      setGreeting((saved.config.greeting as string) || "");
       setText(
         (saved.config.system_prompt_override as string | null) ||
           saved._raw_system_prompt ||
@@ -198,6 +204,20 @@ export function SystemPromptView({ tenantId }: { tenantId: string }) {
             </div>
           </div>
         )}
+
+        <div class="admin-field" style={{ margin: "0.75rem 0" }}>
+          <label>Opening line</label>
+          <input
+            type="text"
+            value={greeting}
+            placeholder={`Hi, thanks for contacting ${String(detail.config.name)}. How can I help you today?`}
+            onInput={(e) => setGreeting((e.target as HTMLInputElement).value)}
+          />
+          <span class="admin-muted" style={{ fontSize: "0.8rem" }}>
+            The first thing the bot says on a call or in chat. It's said instantly, before the AI
+            does anything, so it adds no delay. Leave it empty to use the line shown in grey.
+          </span>
+        </div>
 
         <textarea
           class="admin-prompt-editor"

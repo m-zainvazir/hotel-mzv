@@ -7,16 +7,8 @@
   "phone_numbers": [],
   "widget_keys": [],
   "greeting": "Thanks for calling — how can I help you today?",
-  "persona": "Friendly, upbeat and welcoming. Talks about appointments the way a favorite stylist would.",
-  "hours": {
-    "monday": null,
-    "tuesday": { "open": "09:00:00", "close": "19:00:00" },
-    "wednesday": { "open": "09:00:00", "close": "19:00:00" },
-    "thursday": { "open": "09:00:00", "close": "19:00:00" },
-    "friday": { "open": "09:00:00", "close": "19:00:00" },
-    "saturday": { "open": "09:00:00", "close": "17:00:00" },
-    "sunday": null
-  },
+  "persona": "",
+  "hours": {},
   "services": [
     {
       "slug": "haircut",
@@ -25,7 +17,11 @@
       "duration_minutes": 45,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["haircut", "trim", "cut"],
+      "aliases": [
+        "haircut",
+        "trim",
+        "cut"
+      ],
       "event_type_id": null
     },
     {
@@ -35,7 +31,12 @@
       "duration_minutes": 120,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["color", "highlights", "dye", "balayage"],
+      "aliases": [
+        "color",
+        "highlights",
+        "dye",
+        "balayage"
+      ],
       "event_type_id": null
     },
     {
@@ -45,19 +46,27 @@
       "duration_minutes": 45,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["manicure", "pedicure", "nails"],
+      "aliases": [
+        "manicure",
+        "pedicure",
+        "nails"
+      ],
       "event_type_id": null
     }
   ],
   "emergency": {
     "escalation_phone": "+15550000000",
-    "keywords": ["allergic reaction", "burn", "chemical in eye"],
+    "keywords": [
+      "allergic reaction",
+      "burn",
+      "chemical in eye"
+    ],
     "holding_message": "That sounds like it needs attention right away — I'm getting our manager on the line right now.",
     "alert_template": "URGENT — {customer_name} ({customer_phone}): {reason}. Caller is on the line now.",
     "allow_warm_transfer": false
   },
   "booking": {
-    "provider": "stub",
+    "provider": "none",
     "calendar_id": null,
     "event_type_id": null,
     "booking_field_map": {},

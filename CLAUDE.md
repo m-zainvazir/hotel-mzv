@@ -62,6 +62,26 @@ decided too — wanted, but later (`plans/phase10.md` item 13), not Phase 8.
   version but have low free limits. Confirm the active model with
   `python -m scripts.check_model` and the CLI banner (`model=provider/name`).
 
+## Meta / WhatsApp tooling (WhatsApp Business Tools MCP)
+- **Configured for this project at local scope** (private to the operator's machine, not in
+  the repo): `claude mcp get whatsapp-business-tools`, endpoint
+  `https://mcp.facebook.com/whatsapp_business_tools`, tools prefixed `whatsapp_biz_`. It signs
+  in with the **operator's own Meta developer login (OAuth) and acts as them**, with admin
+  reach over every business and WhatsApp account they administer. Meta beta, added
+  2026-10-04; if its tools are missing, run `/mcp` → `whatsapp-business-tools` → Authenticate.
+- **Use it for Meta-side work** in any session: phone-number status, display name and
+  `new_name_status`, webhook configuration, subscribed apps, templates, messaging limits. Do
+  this rather than asking the operator to click through WhatsApp Manager or the App Dashboard.
+  Reads are fine to run.
+- **Every write is an outward action — confirm first:** registering or deregistering a
+  number, changing webhooks, creating templates, sending a message. Registration is capped
+  at 10 attempts per 72h per number (error 133016 locks it out for 72h).
+- **Never part of the bot runtime.** Customer messages arrive by webhook
+  (`app/channels/whatsapp.py`) and replies go out through `app/channels/whatsapp_api.py` with
+  the system-user token. Never add this server to a tenant's `mcp_servers`: a prompt-injected
+  model holding the operator's admin login could re-register numbers or repoint webhooks.
+  The account's ids live in `plans/phase9.5-whatsapp-deployment.md` (Step 0 record).
+
 ## Commands
 - Setup: `python -m venv .venv && pip install -e ".[dev]"`, then `cp .env.example .env`
 - Dev server: `uvicorn app.main:app --reload` (health check at `GET /health` — reports
@@ -1176,7 +1196,112 @@ session) plus one route, `app/channels/voice_live.py`. 65 new tests, suite
   scheduling are the least-tested code in this phase, and 9.1/9.2 shipped
   three UI bugs every test passed.
 
+**Phase 9.5 (cancel + reschedule, and four-digit booking references) is
+code-complete, offline-tested and live-verified against the real Cal.com
+account.** `plans/phase10.md` item 5 — deferred three times since Phase 3 —
+is done: `cancel_booking` and `reschedule_booking` are native tools bound
+on **every** channel for **every** tenant, because a caller who can make a
+booking and not move it has half a receptionist. The provider methods have
+existed since Phase 3 with nothing exposing them.
+
+- **References are derived, never stored** (`app/tools/booking/reference.py`),
+  so switching them on needs no migration and no backfill. A reference is the
+  job's position among that date's bookings in the order they were made:
+  1000, 1001, ... restarting at 1000 each date, exactly as asked for. Two
+  properties fall out of deriving rather than allocating, and both matter:
+  two callers can never be handed the same number (an allocated counter can
+  double-issue under a race; a position in an ordering cannot), and a
+  cancelled booking keeps its place so cancelling 1001 never slides 1002
+  onto a number its caller was never told.
+- **A reference belongs to a date**, so rescheduling to another day issues a
+  new one — `reschedule_booking` reads it out. The same four digits repeat
+  across dates by design, so `find_by_reference` returns *all* matches and
+  the tool asks which day rather than guessing.
+- **On for every bot** (`booking.reference_ids`, default `True`) — shipped
+  off-by-default for one session, then made universal by client decision.
+  **The scheme is provider-independent by construction**, which is the part
+  worth remembering: the number is the job's position among that date's rows
+  in *our own* `jobs` table, never anything a calendar returns, so Cal.com,
+  the stub and any future Calendly/Google provider behave identically. There
+  is no "compatible booking service" subset to gate on, and the question of
+  which providers support it does not arise. Live-confirmed across all five
+  bots in Supabase (one `mcp_calcom`, four `stub`) — all `references=True`
+  with no per-bot edit, since a config that never mentions the field
+  inherits the default. Still a field, so a bot whose callers shouldn't hear
+  one can opt out; the admin Config tab renders it as a checkbox.
+  Cancel/reschedule are likewise universal and need no config: they identify
+  a booking by reference, or by date+time, or by phone.
+- **This could not have been done in the prompt**, which was the original
+  suggestion. A model cannot count a date's existing bookings (no tool
+  reports them), cannot persist the number→booking mapping across
+  conversations, and two callers booking at once would be handed the same
+  digits. The prompt does none of the work; the tool result carries the
+  instruction ("READ THIS NUMBER OUT"), which is this codebase's existing
+  pattern for telling the model what to do with a result.
+- **Live-verified end to end** against the real account: book → reference
+  1004 → cancel (confirmed `cancelled` via Cal.com's own `/v2/bookings`),
+  and book → reference 1005 → reschedule → cancel, which is the path that
+  exposed the stale-uid bug in the gotcha below.
+
+**Phase 9.6 (plain config, Connections, REST API tools) is code-complete and offline-tested
+— see `plans/phase9.6.md`. Not deployed; the live-bot migration is deliberately held until
+it is.** The Config tab is Basics → Connections → Safety & handoff → Channels, with
+everything else in a collapsed Advanced; greeting moved to the AI Prompt tab ("Opening
+line", `TenantConfig.opening_line`), persona and hours left the panel for good.
+- **No calendar is a state, not a simulation.** `booking.provider: "none"` binds no booking
+  tool and tells the model to take details and `escalate`. `"stub"` survives only as the
+  model default for old configs and tests — never offered in the panel.
+- **REST API tools** (`app/external/rest.py`) are tier 2 beside MCP, and
+  `app/external/__init__.py::external_tools_for` is the ONE place `reason` and the `tools`
+  node get non-native tools from — the Phase 6 bind/execute lesson. Don't add a second list.
+- **Secrets are write-only from the panel** (`PUT/DELETE /admin/api/tenants/{id}/secrets/
+  {name}`); no route returns a value, and `calcom_mcp_*` names are refused.
+- **Never write `provider: "none"` (or any new-shape field) into Supabase before the code that
+  reads it is deployed** — production shares the database. `scripts/migrate_phase_9_6.py`
+  is dry-run by default for exactly this reason.
+
 ## Gotchas learned the hard way
+- **Every per-turn cache expires after 5 minutes, so `keep_warm_loop` (`app/brain/warmup.py`)
+  refreshes every active bot ahead of its TTL. Don't remove it.** Without it, the first
+  message after any pause reloads the MCP tool list and the Cal.com session synchronously
+  in front of the reply. Measured on WhatsApp (2026-10-04): a "Hi" after a pause went from
+  6.0s to 3.4s, and the first one after boot from 12.1s to 5.6s. Tests disable it via
+  `KEEP_WARM_INTERVAL_SECONDS=0` in `tests/conftest.py`. It warms `KEEP_WARM_CONCURRENCY` (4) bots
+  at a time, and a hung bot is skipped rather than holding up a round. Don't make it
+  sequential again: a round then lasts as long as all the bots' warm-ups added together,
+  and with enough slow MCP servers caches expire before they're renewed.
+- **Measure latency on the deploy, not on this box.** Each checkpointer round trip is
+  ~200–430ms from Karachi to us-east-1, and a turn makes several. The Gemini free tier
+  varies 1–6s to first byte on *identical* requests. That isn't thinking time:
+  `gemini-3.1-flash-lite` spends zero thinking tokens by default (`GOOGLE_THINKING_LEVEL`
+  exists for models that don't). The free tier is also capped at 15 requests a minute per
+  model, which is the platform's real throughput ceiling until billing is on.
+- **An asyncio task cancelled before its first step never enters its own `try`, so its
+  `finally` never runs.** Hit with keep-warm's delayed close of a retired Cal.com session:
+  shutdown right after a swap would have leaked it. If a shutdown path cancels a task,
+  hold the resource outside the task too (`_retiring` in `mcp_calcom.py`).
+- **The model's own buttons beat `check_availability`'s slot chips, everywhere.**
+  `stream_turn` holds a turn's `suggestions` to the end and drops them if `actions` were
+  offered. Before this, every time was offered twice, on WhatsApp and in the widget.
+- **Cal.com's `reschedule_booking` does not move a booking — it cancels the old one and
+  creates a new one with a NEW uid.** `McpBookingProvider.reschedule` discarded the
+  response, so `calendar_event_id` kept pointing at the cancelled original and the next
+  cancel/reschedule for that job addressed a booking that no longer existed: a flat
+  `Error 400: Cal.com API error (400)`, with nothing in the message to say why. Shipped in
+  Phase 9 Part A and invisible until Phase 9.5 gave the model a `cancel_booking` tool —
+  exactly the "unverified, nothing calls them yet" caveat CLAUDE.md carried for eighteen
+  months of session time. Live-proven both ways: cancelling a *fresh* booking always
+  worked (so the arguments were right all along), cancelling a *rescheduled* one 400'd
+  until the new uid was persisted. A missing uid in the response keeps the old one and
+  warns, rather than blanking the field — a stale id is recoverable, a missing one leaves
+  the booking unreachable forever.
+- **A booking reference lookup must never be able to fail a booking that already
+  happened.** `book_job` derives the caller's four-digit reference *after* the calendar
+  has accepted the booking; the store read for it timed out live (`SupabaseStoreError:
+  Supabase request timed out: GET /jobs`), the exception escaped the tool, and a booking
+  Cal.com had genuinely taken came back to the model as a failure it would have
+  apologised for. `_safe_reference` swallows everything now. Anything computed after an
+  irreversible side effect belongs inside a `try`.
 - **`normalize_phone` hardcoded `+1` for any ten-digit number, on a product whose default
   timezone is `Asia/Karachi`.** A caller reading out `0333333333` was stored as
   `+10333333333` — silently, in the same config that says the business is in Pakistan, and
@@ -1499,7 +1624,11 @@ session) plus one route, `app/channels/voice_live.py`. 65 new tests, suite
   Vault (where the winner already persisted the new token) and retry once. If the stored
   value is unchanged the grant really is dead and it raises without a second request.
   Note this is *recovery*, not prevention — the underlying design (one grant, many
-  processes) still races; it just heals now.
+  processes) still races; it just heals now. **It doesn't always heal:** hotel-mzv's grant
+  died on 2026-10-04 (`invalid_grant` on the token stored in Vault, no race retry). A
+  profiling script and the local server had both used it that day. Don't point a second
+  process (script, probe, load test) at a live `mcp_calcom` bot. Profile a stub-provider
+  bot instead.
 - **A stored Cal.com grant proves nothing until a real tool call goes through it.**
   `scripts/authorize_calcom.py::_verify_grant` deliberately exercises the *headless*
   refresh path (not the code exchange's own access token — the exchange looked perfect in

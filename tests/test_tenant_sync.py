@@ -91,6 +91,15 @@ class TestSyncTenant:
         orphan row forever — check_availability would keep offering a
         service the tenant no longer declares, and MCP_SOURCE=supabase would
         keep loading a server that was supposedly removed."""
+        from app.tenancy.models import McpServerConfig
+
+        # Its own server, not whatever hotel-mzv's file declares today: the
+        # filtered delete only exists while the tenant has at least one.
+        hotel = hotel.model_copy(
+            update={
+                "mcp_servers": [McpServerConfig(name="search", url="https://mcp.example.com/mcp")]
+            }
+        )
 
         def handler(req: httpx.Request) -> httpx.Response:
             if req.url.path == "/tenants":

@@ -58,10 +58,11 @@ from app.config import get_settings
 from app.db.factory import get_store
 from app.mcp.oauth import has_grant as has_calcom_grant
 from app.tenancy import admin as tenancy_admin
+from app.tenancy.connections import list_connections, secret_name_problem
 from app.tenancy.loader import get_repository, get_tenant_config
-from app.tenancy.models import TenantConfig
+from app.tenancy.models import TenantConfig, WhatsAppSettings
 from app.tenancy.repository import TenantNotFoundError
-from app.tenancy.secrets import TenantSecretError, resolve_secret
+from app.tenancy.secrets import TenantSecretError, resolve_secret, set_tenant_secret
 from app.tenancy.sync import TenantSyncError
 from app.tools.booking.schedule import availability_schedule_for
 
@@ -231,7 +232,26 @@ async def _tenant_detail(live: TenantConfig) -> dict:
     # config, not the draft: a share link has to keep working after the
     # draft it was copied from is discarded.
     body["share_url"] = _share_url(live)
+    body["voice_share_url"], body["voice_share_note"] = _voice_share(live)
     return body
+
+
+def _voice_share(live: TenantConfig) -> tuple[str | None, str | None]:
+    """(url, None) when `/bot/{key}/voice` would serve, else (None, why) —
+    the same refusals that route makes, said in words an operator can act on."""
+    url = _share_url(live)
+    if url is None:
+        return None, "This bot has no widget key yet. Add one in Config."
+    if not get_settings().voice_live_enabled:
+        return None, "Voice is turned off on this server (VOICE_LIVE_ENABLED)."
+    if not live.channels.voice.enabled:
+        return None, "Voice is turned off for this bot. Turn it on in Config → Channels."
+    if not live.channels.voice.public_link:
+        return None, (
+            'Off for this bot. Turn on "Public voice link" in Config → Channels, then '
+            "deploy. It's off by default because every minute on it is billed."
+        )
+    return f"{url}/voice", None
 
 
 def _share_url(live: TenantConfig) -> str | None:
@@ -314,7 +334,10 @@ async def put_tenant(
 
     try:
         await tenancy_admin.save_draft(proposed, expected_version=if_match)
-    except tenancy_admin.VersionConflictError as exc:
+    except (
+        tenancy_admin.VersionConflictError,
+        tenancy_admin.WhatsAppNumberConflictError,
+    ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return await _tenant_detail(live)
@@ -357,7 +380,10 @@ async def deploy_tenant_route(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=_validation_errors(exc),
         ) from exc
-    except tenancy_admin.VoiceConsentRequiredError as exc:
+    except (
+        tenancy_admin.VoiceConsentRequiredError,
+        tenancy_admin.WhatsAppNumberConflictError,
+    ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     try:
@@ -407,7 +433,10 @@ async def switch_version_route(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=_validation_errors(exc),
         ) from exc
-    except tenancy_admin.VoiceConsentRequiredError as exc:
+    except (
+        tenancy_admin.VoiceConsentRequiredError,
+        tenancy_admin.WhatsAppNumberConflictError,
+    ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     try:
@@ -524,15 +553,17 @@ class CreateTenantRequest(BaseModel):
     source_tenant_id: str | None = None
     tenant_id: str
     name: str
-    trade: str
-    greeting: str
+    #: Phase 9.6: optional. Blank keeps the template's / source's own trade,
+    #: or "business" for a blank bot.
+    trade: str = ""
+    #: Phase 9.6: optional — the opening line lives on the AI Prompt tab now,
+    #: and an empty one falls back to `TenantConfig.opening_line`'s default.
+    greeting: str = ""
     escalation_phone: str
     #: Phase 9.4. Supplied → this bot books against a real Cal.com calendar
-    #: (`mcp_calcom`) and Cal.com owns its availability. Omitted → the
-    #: simulated calendar, with the editable hours grid in the Config tab.
-    #: Templates deliberately still ship `"stub"`: a template carrying a
-    #: Cal.com provider with no event type would fail
-    #: `_calcom_tenants_declare_event_types` the moment it was loaded.
+    #: (`mcp_calcom`) and Cal.com owns its availability. Omitted → no
+    #: calendar at all (Phase 9.6, `provider: "none"`): the bot takes booking
+    #: requests as messages for staff until one is connected.
     calcom_event_type_id: int | None = None
     timezone: str | None = None
 
@@ -621,18 +652,35 @@ async def create_tenant_route(
         **base,
         "tenant_id": payload.tenant_id,
         "name": payload.name,
-        "trade": payload.trade,
-        "greeting": payload.greeting,
+        "trade": payload.trade.strip() or base.get("trade") or "business",
+        "greeting": payload.greeting.strip() or base.get("greeting") or "",
+        # Phase 9.6: hours are gone from the product. A calendar (Cal.com)
+        # owns availability; without one there is nothing to book.
+        "hours": {},
         "emergency": {
             **(base.get("emergency") or {}),
             "escalation_phone": payload.escalation_phone,
         },
         "widget_keys": [_generate_widget_key()],
         "status": "active",
+        # Every mode, not just clone: a new bot is never born answering on a
+        # WhatsApp number. A cloned source's number would split one number's
+        # traffic between two bots, which resolve_whatsapp_number refuses
+        # outright — the number would go dead for both. Connected afterwards
+        # (scripts/connect_whatsapp.py / the Config tab).
+        "whatsapp": WhatsAppSettings().model_dump(mode="json"),
     }
     if payload.timezone:
         merged["timezone"] = payload.timezone
-    if payload.calcom_event_type_id is not None:
+    if payload.calcom_event_type_id is None:
+        # Never inherit a source bot's calendar, and never fall back to the
+        # simulated one: a bot with nothing connected has no calendar.
+        merged["booking"] = {
+            **(base.get("booking") or {}),
+            "provider": "none",
+            "event_type_id": None,
+        }
+    else:
         # Same one-level-deeper merge as `emergency` above, and for the same
         # reason: a template's `require_address` / `booking_field_map` are
         # trade-specific and must survive being pointed at a real calendar.
@@ -1007,6 +1055,81 @@ async def get_calcom_status(
     # Cal.com's side, neither of which this app can see from config alone.
     body["timezone_matches"] = (not schedule.timezone) or schedule.timezone == config.timezone
     return body
+
+
+async def _config_for_panel(tenant_id: str) -> TenantConfig:
+    """The draft if there is one, else live — what every Config-tab read uses."""
+    try:
+        live = get_tenant_config(tenant_id)
+    except TenantNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    draft, _ = await tenancy_admin.get_draft(tenant_id)
+    return draft if draft is not None else live
+
+
+@router.get("/tenants/{tenant_id}/connections")
+async def get_connections(
+    tenant_id: str, principal: AdminPrincipal = Depends(require_tenant_access)
+) -> dict:
+    """Phase 9.6: everything this bot reaches outside itself, and whether each
+    one works. Computed, never stored; secret *presence* only, never values."""
+    config = await _config_for_panel(tenant_id)
+    calendar_problem = None
+    if config.booking.provider in _CALCOM_PROVIDERS:
+        calendar_problem = await _calcom_credential_problem(config)
+    return await list_connections(config, calendar_problem=calendar_problem)
+
+
+class SecretValue(BaseModel):
+    value: str
+
+
+@router.put("/tenants/{tenant_id}/secrets/{name}")
+async def put_secret(
+    tenant_id: str,
+    name: str,
+    payload: SecretValue,
+    principal: AdminPrincipal = Depends(require_tenant_access),
+) -> dict:
+    """Phase 9.6: store one credential in Vault for this bot. **Write-only** —
+    no route returns a secret value, ever; the panel shows "set" or "not set"."""
+    _require_operator(principal, "set credentials")
+    await _config_for_panel(tenant_id)  # 404 for an unknown bot
+    problem = secret_name_problem(name)
+    if problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+    value = payload.value.strip()
+    if not value or len(value) > 4096:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="value must be 1-4096 characters — use DELETE to remove a secret",
+        )
+    try:
+        await set_tenant_secret(tenant_id, name, value)
+    except TenantSecretError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    logger.info("secret set tenant=%s name=%s", tenant_id, name)  # never the value
+    return {"name": name, "present": True}
+
+
+@router.delete("/tenants/{tenant_id}/secrets/{name}")
+async def delete_secret(
+    tenant_id: str, name: str, principal: AdminPrincipal = Depends(require_tenant_access)
+) -> dict:
+    """Overwrite with an empty value, which every reader treats as "not set" —
+    and, deliberately, as NOT falling back to a shared platform credential:
+    removing a bot's key must not quietly put it on someone else's account."""
+    _require_operator(principal, "set credentials")
+    await _config_for_panel(tenant_id)  # 404 for an unknown bot
+    problem = secret_name_problem(name)
+    if problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problem)
+    try:
+        await set_tenant_secret(tenant_id, name, "")
+    except TenantSecretError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    logger.info("secret removed tenant=%s name=%s", tenant_id, name)
+    return {"name": name, "present": False}
 
 
 @router.get("/tenants/{tenant_id}/metrics")

@@ -40,6 +40,7 @@ from typing import Any
 
 from langchain_core.tools import BaseTool
 
+from app import log_once
 from app.config import get_settings
 from app.mcp.connections import build_connection, redacted
 from app.mcp.registry import servers_for
@@ -52,7 +53,13 @@ _lock = RLock()
 _cache: dict[str, tuple[float, str, list[BaseTool]]] = {}
 
 
-async def load_mcp_tools(tenant: TenantConfig, *, client: Any = None) -> list[BaseTool]:
+async def load_mcp_tools(
+    tenant: TenantConfig, *, client: Any = None, max_age: float | None = None
+) -> list[BaseTool]:
+    """`max_age` (seconds) treats a cached list older than that as expired.
+    Only the keep-warm loop passes it (app/brain/warmup.py): refreshing ahead
+    of the TTL means no customer turn ever pays the cold reload — measured at
+    3.2s on hotel-mzv, most of it a configured server that is unreachable."""
     settings = get_settings()
     if not settings.mcp_enabled:
         return []
@@ -73,6 +80,7 @@ async def load_mcp_tools(tenant: TenantConfig, *, client: Any = None) -> list[Ba
             cached
             and cached[1] == fingerprint
             and now - cached[0] < settings.mcp_tool_cache_ttl_seconds
+            and (max_age is None or now - cached[0] < max_age)
         ):
             return cached[2]
 
@@ -122,15 +130,24 @@ async def _load_fresh(
                 mcp_client.get_tools(server_name=server_name),
                 timeout=settings.mcp_connect_timeout_seconds,
             )
-        except Exception:
-            logger.warning(
-                "mcp server %s/%s could not be loaded — skipping it this turn (connection: %r)",
+        except Exception as exc:
+            log_once.failed(
+                logger,
+                f"mcp-load:{tenant_id}/{server_name}",
+                "mcp server %s/%s could not be loaded, skipping it (%s; connection: %r)",
                 tenant_id,
                 server_name,
+                log_once.cause(exc),
                 redacted(connections[server_name]),
-                exc_info=True,
             )
             continue
+        log_once.recovered(
+            logger,
+            f"mcp-load:{tenant_id}/{server_name}",
+            "mcp server %s/%s is back",
+            tenant_id,
+            server_name,
+        )
 
         allowlist = by_name[server_name].tool_allowlist
         if allowlist:

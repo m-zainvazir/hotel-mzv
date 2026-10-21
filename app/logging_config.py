@@ -7,7 +7,7 @@ import logging
 import sys
 
 from app.config import get_settings
-from app.middleware import RequestIdFilter
+from app.middleware import QuerySecretFilter, RequestIdFilter
 
 _configured = False
 
@@ -81,10 +81,17 @@ def configure_logging() -> None:
         uv_logger = logging.getLogger(name)
         uv_logger.handlers.clear()
         uv_logger.propagate = True
+    # uvicorn's access line carries the full query string; a logger-level
+    # filter rewrites secret values before the record ever propagates.
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, QuerySecretFilter) for f in access.filters):
+        access.addFilter(QuerySecretFilter())
 
-    # These are chatty and rarely useful outside deep debugging.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # These are chatty and rarely useful outside deep debugging. `mcp` logs
+    # every handshake at INFO, including the server's session id; `google_genai`
+    # logs "AFC is enabled" on every single model call.
+    for name in ("httpx", "httpcore", "mcp", "google_genai"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     _configured = True
 
 

@@ -3,7 +3,8 @@
 // of this widget most worth getting right, per plan §7.
 //
 // Server-side event types: token, acknowledgement, suggestions, handoff,
-// actions, cards, final, error (app/brain/events.py's EventType). `_events()` also
+// actions, cards, tool, final, error (app/brain/events.py's EventType; `tool` is
+// app/brain/tool_activity.py's display-only visual, sent only when enabled). `_events()` also
 // emits a bare `: ping` comment line as a heartbeat; any line that doesn't
 // start with `data: ` (including that one) is simply not yielded here —
 // that's what makes heartbeats a no-op for the reader rather than something
@@ -16,6 +17,7 @@ export type BrainEventType =
   | "handoff"
   | "actions"
   | "cards"
+  | "tool"
   | "final"
   | "error";
 

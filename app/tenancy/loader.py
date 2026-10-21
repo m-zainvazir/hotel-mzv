@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from threading import RLock
+from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 
@@ -195,10 +197,94 @@ def require_channel_enabled(config: TenantConfig, channel: str) -> None:
     two endpoints, `app/channels/vapi_llm.py`, and `/test/session`
     (`app/main.py`). Defaults are true/true, so this is a no-op for every
     tenant that hasn't opted out of a channel.
+
+    An unknown channel RAISES rather than passing. It used to map to `None`
+    and pass silently, which meant a new adapter that invented its own
+    channel name (`"whatsapp"`) would sail past every kill switch. WhatsApp
+    is deliberately the brain channel `"chat"` with its own switch
+    (`whatsapp.enabled`, checked by `resolve_whatsapp_number`) — see
+    plans/phase9.5-whatsapp-deployment.md D1.
     """
-    toggle = {"chat": config.channels.chat, "voice": config.channels.voice}.get(channel)
-    if toggle is not None and not toggle.enabled:
+    toggles = {"chat": config.channels.chat, "voice": config.channels.voice}
+    if channel not in toggles:
+        raise ValueError(f"unknown channel {channel!r}; expected one of {sorted(toggles)}")
+    toggle = toggles[channel]
+    if not toggle.enabled:
         logger.warning(
             "refusing tenant %s on channel=%s — channel disabled", config.tenant_id, channel
         )
         raise ChannelDisabledError(f"tenant {config.tenant_id!r} has channel {channel!r} disabled")
+
+
+@dataclass(frozen=True)
+class WhatsAppRoute:
+    """Which bot a WhatsApp number belongs to, and how it answers there.
+
+    `kind == "moved"` means the number is in that bot's
+    `whatsapp.previous_phone_number_ids` (Option A → B, path B1): the bot
+    answers with a fixed "we've moved" reply, never a model turn.
+    """
+
+    tenant: TenantConfig
+    kind: Literal["live", "moved"]
+
+
+def resolve_whatsapp_number(phone_number_id: str) -> WhatsAppRoute:
+    """Map Meta's `metadata.phone_number_id` to the bot that owns it.
+
+    Phase 9.5. Built on the repository protocol's own `list_ids()`/`get()`
+    rather than a new `find_by_*` method, so every repository — and every
+    test double of one — supports it with no change.
+
+    Fails closed, because a number answered by the wrong bot is a
+    cross-tenant leak:
+
+    * exactly one bot has it live → that bot (a bot still forwarding it as a
+      *previous* number is ignored: reassigning a retired number is
+      legitimate, and the new owner wins);
+    * no live owner and exactly one bot forwarding it → that bot, "moved";
+    * two live owners, or no live owner and two forwarders → refused, logged
+      at ERROR. The admin save path refuses to create the first case
+      (`app/tenancy/admin.py`); this is the backstop for config written some
+      other way.
+
+    Raises `TenantNotFoundError` (unknown or ambiguous), `TenantArchivedError`
+    or `ChannelDisabledError` (`whatsapp.enabled` is false) — the same
+    exception family every other resolver raises, so a caller needs one
+    `except TenantNotFoundError`.
+    """
+    repository = get_repository()
+    live: list[TenantConfig] = []
+    moved: list[TenantConfig] = []
+    for tenant_id in repository.list_ids():
+        config = repository.get(tenant_id)
+        kind = config.whatsapp.routes(phone_number_id)
+        if kind == "live":
+            live.append(config)
+        elif kind == "moved":
+            moved.append(config)
+
+    if len(live) > 1 or (not live and len(moved) > 1):
+        owners = sorted(c.tenant_id for c in (live if len(live) > 1 else moved))
+        logger.error(
+            "WhatsApp number %s is claimed by more than one bot %s — refusing to route it",
+            phone_number_id,
+            owners,
+        )
+        raise TenantNotFoundError(f"WhatsApp number {phone_number_id} is ambiguous")
+    if live:
+        config, kind = live[0], "live"
+    elif moved:
+        config, kind = moved[0], "moved"
+    else:
+        raise TenantNotFoundError(f"no bot answers WhatsApp number {phone_number_id}")
+
+    _refuse_if_archived(config)
+    if not config.whatsapp.enabled:
+        logger.warning(
+            "refusing tenant %s on WhatsApp number %s — whatsapp disabled",
+            config.tenant_id,
+            phone_number_id,
+        )
+        raise ChannelDisabledError(f"tenant {config.tenant_id!r} has WhatsApp disabled")
+    return WhatsAppRoute(tenant=config, kind=kind)

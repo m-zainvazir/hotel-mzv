@@ -1,0 +1,43 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "102290129340398",
+      "changes": [
+        {
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15550783881",
+              "phone_number_id": "106540352242922"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Pablo Morales"
+                },
+                "wa_id": "16505551234"
+              }
+            ],
+            "messages": [
+              {
+                "from": "16505551234",
+                "id": "wamid.LOCATION_1",
+                "timestamp": "1749416383",
+                "type": "location",
+                "location": {
+                  "address": "101 Forest Ave, Palo Alto, CA 94301",
+                  "latitude": 37.44221496582,
+                  "longitude": -122.16165924072,
+                  "name": "Philz Coffee",
+                  "url": "https://philzcoffee.com/"
+                }
+              }
+            ]
+          },
+          "field": "messages"
+        }
+      ]
+    }
+  ]
+}

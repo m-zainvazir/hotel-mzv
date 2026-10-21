@@ -56,13 +56,7 @@ export function NewTenantView() {
 
   const [tenantId, setTenantId] = useState("");
   const [name, setName] = useState("");
-  const [trade, setTrade] = useState("");
-  const [greeting, setGreeting] = useState("");
   const [escalationPhone, setEscalationPhone] = useState("");
-  // Phase 9.4. Kept as a string, not a number: an empty box has to mean
-  // "no calendar", and a numeric input coerces that to 0 — which would read
-  // as event type 0 and create a bot pointed at nothing.
-  const [calcomEventTypeId, setCalcomEventTypeId] = useState("");
   const [timezone, setTimezone] = useState(DEFAULT_TIMEZONE);
 
   const [error, setError] = useState<string | null>(null);
@@ -90,10 +84,12 @@ export function NewTenantView() {
         source_tenant_id: mode === "clone" ? sourceTenantId : undefined,
         tenant_id: tenantId.trim(),
         name: name.trim(),
-        trade: trade.trim(),
-        greeting: greeting.trim(),
         escalation_phone: escalationPhone.trim(),
-        calcom_event_type_id: calcomEventTypeId.trim() ? Number(calcomEventTypeId.trim()) : null,
+        // Phase 9.6: a new bot always starts with no calendar. Connecting one
+        // (Cal.com, by API key) happens on its Config tab under Connections —
+        // the event-type-only route created an OAuth connection that then
+        // needed a command-line step to finish.
+        calcom_event_type_id: null,
         timezone,
       });
       // `created` is a TenantDetail, so the id lives one level down. Reading
@@ -118,8 +114,8 @@ export function NewTenantView() {
     <div>
       <h1>New bot</h1>
       <p class="admin-muted">
-        Everything else defaults — fine-tune hours, services, booking and voice from the new
-        bot's own Config tab afterward.
+        Just the essentials. Afterwards, write how it should talk on its AI Prompt tab and
+        connect a calendar, alerts or APIs under Connections on its Config tab.
       </p>
       {error && <div class="admin-error-banner">{error}</div>}
 
@@ -210,14 +206,6 @@ export function NewTenantView() {
               <label>Name</label>
               <input type="text" value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
             </div>
-            <div class="admin-field">
-              <label>Trade</label>
-              <input type="text" value={trade} onInput={(e) => setTrade((e.target as HTMLInputElement).value)} />
-            </div>
-          </div>
-          <div class="admin-field">
-            <label>Greeting</label>
-            <textarea value={greeting} onInput={(e) => setGreeting((e.target as HTMLTextAreaElement).value)} />
           </div>
           <div class="admin-field">
             <label>Emergency escalation phone</label>
@@ -234,56 +222,27 @@ export function NewTenantView() {
         </div>
 
         <div class="admin-section">
-          <h2>Calendar</h2>
-          <p class="admin-muted">
-            Connect a Cal.com calendar and it decides everything about availability — which days,
-            which hours, what's already booked. Leave this blank and the bot uses a simulated
-            calendar with hours you set by hand, which is fine for trying it out.
-          </p>
-          <div class="admin-field-row">
-            <div class="admin-field">
-              <label>Cal.com event type ID (optional)</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={calcomEventTypeId}
-                onInput={(e) => setCalcomEventTypeId((e.target as HTMLInputElement).value)}
-                placeholder="6446177"
-              />
-              <span class="admin-muted" style={{ fontSize: "0.8rem" }}>
-                In Cal.com, open the event type and copy the number from its URL.
-              </span>
-              {fieldErrors.get("calcom_event_type_id") && (
-                <span class="admin-field-error">{fieldErrors.get("calcom_event_type_id")}</span>
-              )}
-            </div>
-            <div class="admin-field">
-              <label>Timezone</label>
-              <select
-                value={timezone}
-                onChange={(e) => setTimezone((e.target as HTMLSelectElement).value)}
-              >
-                {timezoneOptions.map((zone) => (
-                  <option value={zone} key={zone}>
-                    {zone}
-                  </option>
-                ))}
-              </select>
-              {fieldErrors.get("timezone") && (
-                <span class="admin-field-error">{fieldErrors.get("timezone")}</span>
-              )}
-            </div>
+          <h2>Where it is</h2>
+          <div class="admin-field">
+            <label>Timezone</label>
+            <select
+              value={timezone}
+              onChange={(e) => setTimezone((e.target as HTMLSelectElement).value)}
+            >
+              {timezoneOptions.map((zone) => (
+                <option value={zone} key={zone}>
+                  {zone}
+                </option>
+              ))}
+            </select>
+            {fieldErrors.get("timezone") && (
+              <span class="admin-field-error">{fieldErrors.get("timezone")}</span>
+            )}
           </div>
-          {calcomEventTypeId.trim() !== "" && (
-            <div class="admin-tile">
-              One more step after creating this bot: authorize it against the Cal.com account
-              that owns the calendar, by running{" "}
-              <code>
-                python -m scripts.authorize_calcom --tenant {tenantId.trim() || "<tenant-id>"}
-              </code>
-              . Until then it won't be able to check availability or book anything.
-            </div>
-          )}
+          <p class="admin-muted">
+            Every time the bot says is in this timezone. It starts with no calendar: booking
+            requests are taken as messages for staff until you connect one.
+          </p>
         </div>
 
         <button class="admin-btn" type="submit" disabled={creating}>

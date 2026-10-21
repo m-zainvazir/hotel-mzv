@@ -24,7 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.prebuilt import ToolNode
 
 from app.brain.state import ReceptionistState
-from app.mcp.client import load_mcp_tools
+from app.external import external_tools_for
 from app.tenancy.loader import tenant_config_from_runnable
 from app.tools.registry import native_tools_for
 
@@ -33,5 +33,8 @@ async def tools(state: ReceptionistState, config: RunnableConfig) -> dict:
     tenant = tenant_config_from_runnable(state["tenant_id"], config)
     channel = state.get("channel", "chat")
 
-    available = native_tools_for(tenant, channel) + await load_mcp_tools(tenant)
+    native = native_tools_for(tenant, channel)
+    # The same call `reason` makes (app/external/__init__.py), so the tool set
+    # executed here is exactly the one the model was offered.
+    available = native + await external_tools_for(tenant, taken={t.name for t in native})
     return await ToolNode(available).ainvoke(state, config)

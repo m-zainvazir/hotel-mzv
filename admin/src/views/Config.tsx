@@ -3,10 +3,8 @@ import { useEffect, useState } from "preact/hooks";
 import {
   ApiError,
   archiveTenant,
-  CalcomStatus,
   createTestLink,
   discardDraft,
-  getCalcomStatus,
   getTenantConfig,
   purgeTenant,
   restoreTenant,
@@ -16,13 +14,8 @@ import {
   TenantDetail,
 } from "../api";
 import { navigate } from "../router";
-
-const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
-
-interface DayHoursValue {
-  open: string;
-  close: string;
-}
+import { ConnectionsSection } from "./Connections";
+import { CheckboxField, ListField, NumberField, TextAreaField, TextField } from "./fields";
 
 interface ServiceValue {
   slug: string;
@@ -41,23 +34,8 @@ interface EmergencyValue {
   holding_message: string;
   alert_template: string;
   allow_warm_transfer: boolean;
-}
-
-interface BookingValue {
-  provider: string;
-  calendar_id: string | null;
-  event_type_id: number | null;
-  require_address: boolean;
-  slot_granularity_minutes: number;
-  lead_time_hours: number;
-  horizon_days: number;
-  max_slots_returned: number;
-}
-
-interface NotificationsValue {
-  provider: string;
-  from_number: string | null;
-  confirmation_template: string;
+  handoff_keywords?: string[];
+  alert_channels?: string[];
 }
 
 interface VoiceValue {
@@ -83,15 +61,6 @@ interface KnowledgeValue {
   max_chunks: number;
 }
 
-interface McpServerValue {
-  name: string;
-  enabled: boolean;
-  transport: string;
-  url: string | null;
-  tool_allowlist: string[];
-  auth_secret_ref: string | null;
-}
-
 interface LinkValue {
   slug: string;
   label: string;
@@ -115,7 +84,10 @@ interface UiValue {
   allowed_hosts: string[];
   max_cards: number;
   opening_turn: boolean;
+  show_tool_calls?: ToolCallsMode;
 }
+
+type ToolCallsMode = "none" | "chat" | "voice" | "both";
 
 const UI_DEFAULTS: UiValue = {
   buttons: true,
@@ -123,6 +95,7 @@ const UI_DEFAULTS: UiValue = {
   allowed_hosts: [],
   max_cards: 10,
   opening_turn: true,
+  show_tool_calls: "none",
 };
 
 interface ChannelToggleValue {
@@ -131,7 +104,7 @@ interface ChannelToggleValue {
 
 interface ChannelsValue {
   chat: ChannelToggleValue;
-  voice: ChannelToggleValue;
+  voice: ChannelToggleValue & { public_link?: boolean };
 }
 
 type FieldErrors = Map<string, string>;
@@ -179,29 +152,19 @@ export function ConfigView({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>(new Map());
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
-  // Phase 9.4. null while loading; a failed fetch leaves it null and the
-  // Hours section falls back to the editable grid — the safe direction, since
-  // the alternative hides the only controls that work.
-  const [calcom, setCalcom] = useState<CalcomStatus | null>(null);
-
-  function loadCalcom(): void {
-    getCalcomStatus(tenantId)
-      .then(setCalcom)
-      .catch(() => setCalcom(null));
-  }
+  //: Bumped after each save so Connections re-reads statuses for the new draft.
+  const [reloadToken, setReloadToken] = useState(0);
 
   function load(): void {
     setConfig(null);
     setDetail(null);
     setError(null);
-    setCalcom(null);
     getTenantConfig(tenantId)
       .then((d) => {
         setDetail(d);
         setConfig(d.config);
       })
       .catch((err) => setError(err instanceof ApiError ? err.message : "failed to load config"));
-    loadCalcom();
   }
 
   useEffect(load, [tenantId]);
@@ -217,6 +180,7 @@ export function ConfigView({
       setDetail(saved);
       setConfig(saved.config);
       setSavedNotice(true);
+      setReloadToken((n) => n + 1);
       onDraftChanged?.();
     } catch (err) {
       if (err instanceof ApiError && err.status === 422) {
@@ -271,6 +235,13 @@ export function ConfigView({
     setConfig({ ...config, [key]: value });
   }
 
+  //: Several sections at once — a connection often touches two (e.g. Slack
+  //: adds a secret AND an entry in `emergency.alert_channels`).
+  function patch(p: Partial<TenantConfig>): void {
+    if (!config) return;
+    setConfig({ ...config, ...p } as TenantConfig);
+  }
+
   if (error && !config) {
     return <div class="admin-error-banner">{error}</div>;
   }
@@ -278,7 +249,6 @@ export function ConfigView({
     return <p class="admin-muted">Loading…</p>;
   }
 
-  const health = detail._health;
   const diffKeys = detail.has_draft ? diffTopLevelKeys(detail.config, detail.live_config) : [];
 
   return (
@@ -305,20 +275,6 @@ export function ConfigView({
         </div>
       )}
 
-      {health && (
-        <div class="admin-tiles" style={{ marginBottom: "1rem" }}>
-          <HealthBadge label="Booking" live={health.booking_is_live} value={health.booking_provider} />
-          <HealthBadge
-            label="Notifications"
-            live={health.notifications_is_live}
-            value={health.notifications_provider}
-          />
-          <HealthBadge label="Vapi assistant" live={health.vapi_assistant_configured} value="" />
-          <HealthBadge label="Warm transfer" live={health.warm_transfer_enabled} value="" />
-          <HealthBadge label="Widget origin lock" live={!health.chat_allowed_origins_empty} value="" />
-        </div>
-      )}
-
       {error && <div class="admin-error-banner">{error}</div>}
       {savedNotice && (
         <div class="admin-tile" style={{ marginBottom: "1rem" }}>
@@ -332,15 +288,12 @@ export function ConfigView({
         <p class="admin-muted">tenant_id: {config.tenant_id} (fixed)</p>
         <div class="admin-field-row">
           <TextField label="Name" value={config.name} onChange={(v) => update("name", v)} />
-          <TextField label="Trade" value={config.trade} onChange={(v) => update("trade", v)} />
           <TimezoneField
             value={config.timezone as string}
             onChange={(v) => update("timezone", v as never)}
             error={fieldErrors.get("timezone")}
           />
         </div>
-        <TextAreaField label="Greeting" value={config.greeting} onChange={(v) => update("greeting", v)} />
-        <TextAreaField label="Persona" value={config.persona} onChange={(v) => update("persona", v)} />
         <div class="admin-field">
           <label>Status {!isOperator && "(operator only)"}</label>
           <select
@@ -358,32 +311,17 @@ export function ConfigView({
             picking a value here and saving.
           </span>
         </div>
-        <ListField
-          label="Phone numbers"
-          disabled={!isOperator}
-          values={(config.phone_numbers as string[]) ?? []}
-          onChange={(v) => update("phone_numbers", v as never)}
-        />
-        <ListField
-          label="Widget keys"
-          disabled={!isOperator}
-          values={(config.widget_keys as string[]) ?? []}
-          onChange={(v) => update("widget_keys", v as never)}
-        />
+        <p class="admin-muted">
+          The opening line and how the bot talks live on the <strong>AI Prompt</strong> tab.
+        </p>
       </div>
 
-      <HoursSection
-        value={(config.hours as Record<string, DayHoursValue | null>) ?? {}}
-        onChange={(v) => update("hours", v as never)}
-        errors={fieldErrors}
-        calcom={calcom}
-        timezone={config.timezone as string}
-      />
-
-      <ServicesSection
-        value={(config.services as ServiceValue[]) ?? []}
-        onChange={(v) => update("services", v as never)}
-        errors={fieldErrors}
+      <ConnectionsSection
+        tenantId={tenantId}
+        config={config}
+        onPatch={patch}
+        isOperator={isOperator}
+        reloadToken={reloadToken}
       />
 
       <EmergencySection
@@ -392,80 +330,92 @@ export function ConfigView({
         errors={fieldErrors}
       />
 
-      <BookingSection
-        value={config.booking as unknown as BookingValue}
-        onChange={(v) => update("booking", v as never)}
-        isOperator={isOperator}
-        errors={fieldErrors}
-        calcom={calcom}
-      />
-
-      <NotificationsSection
-        value={config.notifications as unknown as NotificationsValue}
-        onChange={(v) => update("notifications", v as never)}
-      />
-
-      <VoiceSection
-        value={config.voice as unknown as VoiceValue}
-        onChange={(v) => update("voice", v as never)}
-        isOperator={isOperator}
-        errors={fieldErrors}
-      />
-
-      <ChatSection
-        value={config.chat as unknown as ChatValue}
-        onChange={(v) => update("chat", v as never)}
-      />
-
-      <KnowledgeSection
-        value={config.knowledge as unknown as KnowledgeValue}
-        onChange={(v) => update("knowledge", v as never)}
-        errors={fieldErrors}
-      />
-
-      <McpServersSection
-        value={(config.mcp_servers as McpServerValue[]) ?? []}
-        onChange={(v) => update("mcp_servers", v as never)}
-        isOperator={isOperator}
-        errors={fieldErrors}
-      />
-
-      <LinksSection
-        value={(config.links as LinkValue[]) ?? []}
-        onChange={(v) => update("links", v as never)}
-        flows={(config.flows as FlowValue[]) ?? []}
-        errors={fieldErrors}
-      />
-
-      <FlowsSection
-        value={(config.flows as FlowValue[]) ?? []}
-        onChange={(v) => update("flows", v as never)}
-        links={(config.links as LinkValue[]) ?? []}
-        menuFlow={(config.chat as unknown as ChatValue)?.menu_flow ?? null}
-        onMenuFlowChange={(id) =>
-          update("chat", {
-            ...(config.chat as unknown as ChatValue),
-            menu_flow: id,
-          } as never)
-        }
-        errors={fieldErrors}
-      />
-
-      <UiSection
-        value={(config.ui as unknown as UiValue) ?? UI_DEFAULTS}
-        onChange={(v) => update("ui", v as never)}
-        errors={fieldErrors}
-      />
 
       <ChannelsSection
         value={config.channels as unknown as ChannelsValue}
         onChange={(v) => update("channels", v as never)}
       />
 
-      <div class="admin-section">
-        <h2>Vapi wiring (read-only — change via `provision_vapi`, not here)</h2>
-        <pre style={{ fontSize: "0.8rem" }}>{JSON.stringify(config.vapi, null, 2)}</pre>
-      </div>
+
+      <ChatSection
+        value={config.chat as unknown as ChatValue}
+        onChange={(v) => update("chat", v as never)}
+      />
+
+
+      <details class="admin-advanced">
+        <summary>Advanced</summary>
+        <p class="admin-muted">
+          Rarely needed. Everything here has a sensible default, and the AI Prompt usually covers it.
+        </p>
+        <div class="admin-section">
+          <h2>Identity</h2>
+          <TextField label="Trade (used in the prompt, e.g. hotel, clinic)" value={config.trade} onChange={(v) => update("trade", v)} />
+          <ListField
+            label="Phone numbers"
+            disabled={!isOperator}
+            values={(config.phone_numbers as string[]) ?? []}
+            onChange={(v) => update("phone_numbers", v as never)}
+          />
+          <ListField
+            label="Widget keys"
+            disabled={!isOperator}
+            values={(config.widget_keys as string[]) ?? []}
+            onChange={(v) => update("widget_keys", v as never)}
+          />
+        </div>
+
+        <ServicesSection
+          value={(config.services as ServiceValue[]) ?? []}
+          onChange={(v) => update("services", v as never)}
+          errors={fieldErrors}
+        />
+
+        <VoiceSection
+          value={config.voice as unknown as VoiceValue}
+          onChange={(v) => update("voice", v as never)}
+          isOperator={isOperator}
+          errors={fieldErrors}
+        />
+
+        <KnowledgeSection
+          value={config.knowledge as unknown as KnowledgeValue}
+          onChange={(v) => update("knowledge", v as never)}
+          errors={fieldErrors}
+        />
+
+        <LinksSection
+          value={(config.links as LinkValue[]) ?? []}
+          onChange={(v) => update("links", v as never)}
+          flows={(config.flows as FlowValue[]) ?? []}
+          errors={fieldErrors}
+        />
+
+        <FlowsSection
+          value={(config.flows as FlowValue[]) ?? []}
+          onChange={(v) => update("flows", v as never)}
+          links={(config.links as LinkValue[]) ?? []}
+          menuFlow={(config.chat as unknown as ChatValue)?.menu_flow ?? null}
+          onMenuFlowChange={(id) =>
+            update("chat", {
+              ...(config.chat as unknown as ChatValue),
+              menu_flow: id,
+            } as never)
+          }
+          errors={fieldErrors}
+        />
+
+        <UiSection
+          value={(config.ui as unknown as UiValue) ?? UI_DEFAULTS}
+          onChange={(v) => update("ui", v as never)}
+          errors={fieldErrors}
+        />
+
+        <div class="admin-section">
+          <h2>Vapi wiring (read-only — change via `provision_vapi`, not here)</h2>
+          <pre style={{ fontSize: "0.8rem" }}>{JSON.stringify(config.vapi, null, 2)}</pre>
+        </div>
+      </details>
 
       <button class="admin-btn" onClick={save} disabled={saving}>
         {saving ? "Saving…" : "Save draft"}
@@ -608,22 +558,6 @@ function DangerZone({
   );
 }
 
-function HealthBadge({ label, live, value }: { label: string; live: boolean; value: string }) {
-  return (
-    <div class="admin-tile">
-      <div class="admin-tile-label">{label}</div>
-      <div>
-        <span class={`admin-badge ${live ? "admin-badge--ok" : "admin-badge--warn"}`}>
-          {value || (live ? "on" : "off")}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-/** Zones offered when the browser can't enumerate them itself. Deliberately
- *  short — it's a fallback, and the free-text box below the picker covers
- *  anything missing. */
 const FALLBACK_TIMEZONES = [
   "Asia/Karachi",
   "Asia/Dubai",
@@ -700,272 +634,6 @@ function TimezoneField({
         speaks or books is in this zone.
       </span>
       {error && <span class="admin-field-error">{error}</span>}
-    </div>
-  );
-}
-
-function TextField({
-  label,
-  value,
-  onChange,
-  error,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  error?: string;
-  disabled?: boolean;
-}) {
-  return (
-    <div class="admin-field">
-      <label>{label}</label>
-      <input
-        type="text"
-        value={value}
-        disabled={disabled}
-        onInput={(e) => onChange((e.target as HTMLInputElement).value)}
-      />
-      {error && <span class="admin-field-error">{error}</span>}
-    </div>
-  );
-}
-
-function TextAreaField({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-}) {
-  return (
-    <div class="admin-field">
-      <label>{label}</label>
-      <textarea value={value} onInput={(e) => onChange((e.target as HTMLTextAreaElement).value)} />
-    </div>
-  );
-}
-
-function NumberField({
-  label,
-  value,
-  onChange,
-  error,
-  disabled,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-  error?: string;
-  disabled?: boolean;
-}) {
-  return (
-    <div class="admin-field">
-      <label>{label}</label>
-      <input
-        type="number"
-        value={value}
-        disabled={disabled}
-        onInput={(e) => onChange(Number((e.target as HTMLInputElement).value))}
-      />
-      {error && <span class="admin-field-error">{error}</span>}
-    </div>
-  );
-}
-
-function CheckboxField({
-  label,
-  checked,
-  onChange,
-  disabled,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <label class="admin-checkbox">
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
-      />
-      {label}
-    </label>
-  );
-}
-
-function ListField({
-  label,
-  values,
-  onChange,
-  disabled,
-}: {
-  label: string;
-  values: string[];
-  onChange: (v: string[]) => void;
-  disabled?: boolean;
-}) {
-  // Holds the RAW text, not `values.join(", ")`.
-  //
-  // This was a controlled input whose displayed value was re-derived from
-  // the parsed array on every keystroke — so typing a comma produced
-  // ["a", ""], `filter(Boolean)` dropped the empty entry, and the field
-  // re-rendered as "a" with the comma erased. A trailing space went the
-  // same way. The net effect: a "(comma-separated)" field that physically
-  // could not accept a second item. It affects every list in this panel —
-  // emergency keywords, service aliases, allowed origins, MCP tool
-  // allowlists — not just the one it was reported on.
-  const [text, setText] = useState(values.join(", "));
-  const external = values.join(" ");
-
-  // Re-sync only when the incoming array genuinely differs from what the
-  // current text parses to — i.e. the config was replaced from outside
-  // (tenant switch, load, discard draft, revert). Mid-typing, "a," parses
-  // to ["a"] which still matches, so the keystroke survives.
-  useEffect(() => {
-    const local = parseList(text).join(" ");
-    if (local !== external) {
-      setText(values.join(", "));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [external]);
-
-  return (
-    <div class="admin-field">
-      <label>{label} (comma-separated)</label>
-      <input
-        type="text"
-        value={text}
-        disabled={disabled}
-        onInput={(e) => {
-          const raw = (e.target as HTMLInputElement).value;
-          setText(raw);
-          onChange(parseList(raw));
-        }}
-      />
-    </div>
-  );
-}
-
-function parseList(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function HoursSection({
-  value,
-  onChange,
-  errors,
-  calcom,
-  timezone,
-}: {
-  value: Record<string, DayHoursValue | null>;
-  onChange: (v: Record<string, DayHoursValue | null>) => void;
-  errors: FieldErrors;
-  calcom: CalcomStatus | null;
-  timezone: string;
-}) {
-  // Phase 9.4. When a real calendar owns availability, editing these times
-  // does nothing — Cal.com's own schedule decides. A note saying so was
-  // already here and did not stop the confusion, because a caveat above a
-  // set of working inputs loses. So the inputs go away entirely.
-  if (calcom?.connected) {
-    return (
-      <div class="admin-section">
-        <h2>
-          Hours <span class="admin-badge admin-badge--ok">Managed in Cal.com</span>
-        </h2>
-        <p class="admin-muted">
-          This bot's availability comes from its Cal.com schedule
-          {calcom.schedule?.name ? ` ("${calcom.schedule.name}")` : ""} — the same source it books
-          against. To change when it can take appointments, edit that schedule in Cal.com. What you
-          see here is read live; the bot caches these hours for a few minutes, so reload this page
-          after editing and the bot picks up the change straight away.
-        </p>
-        {calcom.schedule ? (
-          <table class="admin-table">
-            <tbody>
-              {calcom.schedule.windows.map((window, i) => (
-                <tr key={i}>
-                  <td>{window.days.map((d) => d.slice(0, 3)).join(", ")}</td>
-                  <td>
-                    {window.start} – {window.end}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <p class="admin-field-error">{calcom.reason}</p>
-        )}
-        {calcom.timezone_matches === false && (
-          <div class="admin-field-error" style={{ marginTop: "0.75rem" }}>
-            <strong>Timezone mismatch.</strong> This bot speaks in <code>{timezone}</code> but its
-            Cal.com schedule is set to <code>{calcom.timezone}</code>. Bookings will land on the
-            calendar at a different clock time — and sometimes a different day. Set both to the
-            same zone: the Timezone field above, and the schedule's own timezone in Cal.com
-            (check the account's profile timezone too — it's a separate setting).
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <div class="admin-section">
-      <h2>Hours</h2>
-      <p class="admin-muted">
-        {calcom && calcom.provider !== "stub"
-          ? calcom.reason
-          : "No calendar is connected, so these times are what the bot offers. Connect Cal.com " +
-            "in the Booking section below to have a real calendar decide instead."}
-      </p>
-      {errors.get("hours") && <div class="admin-field-error">{errors.get("hours")}</div>}
-      {WEEKDAYS.map((day) => {
-        const hours = value[day];
-        const closed = hours === null || hours === undefined;
-        return (
-          <div class="admin-day-row" key={day}>
-            <span>{day.slice(0, 3)}</span>
-            <input
-              type="time"
-              value={hours?.open ?? "09:00"}
-              disabled={closed}
-              onInput={(e) =>
-                onChange({
-                  ...value,
-                  [day]: { open: (e.target as HTMLInputElement).value, close: hours?.close ?? "17:00" },
-                })
-              }
-            />
-            <input
-              type="time"
-              value={hours?.close ?? "17:00"}
-              disabled={closed}
-              onInput={(e) =>
-                onChange({
-                  ...value,
-                  [day]: { open: hours?.open ?? "09:00", close: (e.target as HTMLInputElement).value },
-                })
-              }
-            />
-            <CheckboxField
-              label="Closed"
-              checked={closed}
-              onChange={(isClosed) =>
-                onChange({ ...value, [day]: isClosed ? null : { open: "09:00", close: "17:00" } })
-              }
-            />
-          </div>
-        );
-      })}
     </div>
   );
 }
@@ -1069,7 +737,11 @@ function EmergencySection({
 }) {
   return (
     <div class="admin-section">
-      <h2>Emergency</h2>
+      <h2>Safety &amp; handoff</h2>
+      <p class="admin-muted">
+        These are checked by a fixed rule before the AI sees a message, so they work even when
+        the AI wouldn't have caught them. Alerts go to the staff alert channels under Connections.
+      </p>
       <div class="admin-field-row">
         <TextField
           label="Escalation phone"
@@ -1084,143 +756,24 @@ function EmergencySection({
         />
       </div>
       <ListField
-        label="Keywords"
+        label="Danger words (e.g. gas leak, smoke, fire) — the bot gives the safety message and alerts staff"
         values={value.keywords}
         onChange={(v) => onChange({ ...value, keywords: v })}
       />
       <TextAreaField
-        label="Holding message"
+        label="Safety message — said word for word when a danger word comes up"
         value={value.holding_message}
         onChange={(v) => onChange({ ...value, holding_message: v })}
       />
+      <ListField
+        label="Handoff phrases (e.g. refund, speak to a manager) — always passed to staff"
+        values={value.handoff_keywords ?? []}
+        onChange={(v) => onChange({ ...value, handoff_keywords: v })}
+      />
       <TextAreaField
-        label="Alert template"
+        label="Alert text sent to staff"
         value={value.alert_template}
         onChange={(v) => onChange({ ...value, alert_template: v })}
-      />
-    </div>
-  );
-}
-
-function BookingSection({
-  value,
-  onChange,
-  isOperator,
-  errors,
-  calcom,
-}: {
-  value: BookingValue;
-  onChange: (v: BookingValue) => void;
-  isOperator: boolean;
-  errors: FieldErrors;
-  calcom: CalcomStatus | null;
-}) {
-  // Slot granularity and lead time are Cal.com's to decide once it's
-  // connected; horizon and max-slots are not (they're how far ahead we ask
-  // and how many options the bot reads out — Cal.com has no opinion on
-  // either), so those stay whatever the provider is.
-  const calendarOwnsSlots = Boolean(calcom?.connected);
-  return (
-    <div class="admin-section">
-      <h2>Booking</h2>
-      {calcom && !calcom.connected && calcom.provider !== "stub" && (
-        <div class="admin-field-error" style={{ marginBottom: "0.75rem" }}>
-          <strong>Not connected to Cal.com.</strong> {calcom.reason}
-        </div>
-      )}
-      {calendarOwnsSlots && (
-        <p class="admin-muted">
-          Connected to Cal.com. Availability — which days, which times, how long a gap between
-          appointments — is set in Cal.com, not here.
-        </p>
-      )}
-      <div class="admin-field-row">
-        <div class="admin-field">
-          <label>Provider</label>
-          <select
-            value={value.provider}
-            onChange={(e) => onChange({ ...value, provider: (e.target as HTMLSelectElement).value })}
-          >
-            <option value="stub">stub</option>
-            <option value="google">google</option>
-            <option value="calcom">calcom</option>
-            <option value="mcp_calcom">mcp_calcom (Cal.com via its hosted MCP server)</option>
-          </select>
-        </div>
-        <NumberField
-          label="Cal.com event_type_id (operator only)"
-          value={value.event_type_id ?? 0}
-          disabled={!isOperator}
-          onChange={(v) => onChange({ ...value, event_type_id: v || null })}
-          error={errors.get("booking.event_type_id")}
-        />
-        <CheckboxField
-          label="Require address"
-          checked={value.require_address}
-          onChange={(v) => onChange({ ...value, require_address: v })}
-        />
-      </div>
-      <div class="admin-field-row">
-        {!calendarOwnsSlots && (
-          <NumberField
-            label="Slot granularity (min)"
-            value={value.slot_granularity_minutes}
-            onChange={(v) => onChange({ ...value, slot_granularity_minutes: v })}
-          />
-        )}
-        {!calendarOwnsSlots && (
-          <NumberField
-            label="Lead time (hours)"
-            value={value.lead_time_hours}
-            onChange={(v) => onChange({ ...value, lead_time_hours: v })}
-          />
-        )}
-        <NumberField
-          label="How far ahead to look (days)"
-          value={value.horizon_days}
-          onChange={(v) => onChange({ ...value, horizon_days: v })}
-        />
-        <NumberField
-          label="Options to offer at once"
-          value={value.max_slots_returned}
-          onChange={(v) => onChange({ ...value, max_slots_returned: v })}
-        />
-      </div>
-    </div>
-  );
-}
-
-function NotificationsSection({
-  value,
-  onChange,
-}: {
-  value: NotificationsValue;
-  onChange: (v: NotificationsValue) => void;
-}) {
-  return (
-    <div class="admin-section">
-      <h2>Notifications</h2>
-      <div class="admin-field-row">
-        <div class="admin-field">
-          <label>Provider</label>
-          <select
-            value={value.provider}
-            onChange={(e) => onChange({ ...value, provider: (e.target as HTMLSelectElement).value })}
-          >
-            <option value="stub">stub</option>
-            <option value="twilio">twilio</option>
-          </select>
-        </div>
-        <TextField
-          label="From number"
-          value={value.from_number ?? ""}
-          onChange={(v) => onChange({ ...value, from_number: v || null })}
-        />
-      </div>
-      <TextAreaField
-        label="Confirmation template"
-        value={value.confirmation_template}
-        onChange={(v) => onChange({ ...value, confirmation_template: v })}
       />
     </div>
   );
@@ -1266,7 +819,7 @@ function ChatSection({ value, onChange }: { value: ChatValue; onChange: (v: Chat
     <div class="admin-section">
       <h2>Chat widget</h2>
       <ListField
-        label="Allowed origins (empty = any)"
+        label="Websites allowed to embed the chat (empty = any)"
         values={value.allowed_origins}
         onChange={(v) => onChange({ ...value, allowed_origins: v })}
       />
@@ -1333,82 +886,6 @@ function KnowledgeSection({
           error={errors.get("knowledge.max_chunks")}
         />
       </div>
-    </div>
-  );
-}
-
-function McpServersSection({
-  value,
-  onChange,
-  isOperator,
-  errors,
-}: {
-  value: McpServerValue[];
-  onChange: (v: McpServerValue[]) => void;
-  isOperator: boolean;
-  errors: FieldErrors;
-}) {
-  function update(index: number, patch: Partial<McpServerValue>): void {
-    onChange(value.map((s, i) => (i === index ? { ...s, ...patch } : s)));
-  }
-  function remove(index: number): void {
-    onChange(value.filter((_, i) => i !== index));
-  }
-  function add(): void {
-    onChange([
-      ...value,
-      {
-        name: "",
-        enabled: true,
-        transport: "http",
-        url: "",
-        tool_allowlist: [],
-        auth_secret_ref: null,
-      },
-    ]);
-  }
-
-  return (
-    <div class="admin-section">
-      <h2>MCP servers {!isOperator && "(operator only)"}</h2>
-      <p class="admin-muted">
-        A tenant-submitted server URL is an SSRF vector once this becomes tenant-editable —
-        operator-only for that reason (plans/phase10.md item 12).
-      </p>
-      {value.map((server, index) => (
-        <div class="admin-list-item" key={index}>
-          <div class="admin-list-item-header">
-            <strong>{server.name || `Server ${index + 1}`}</strong>
-            <button class="admin-btn admin-btn--danger" disabled={!isOperator} onClick={() => remove(index)}>
-              Remove
-            </button>
-          </div>
-          <div class="admin-field-row">
-            <TextField
-              label="Name"
-              value={server.name}
-              disabled={!isOperator}
-              onChange={(v) => update(index, { name: v })}
-              error={errors.get(`mcp_servers.${index}.name`)}
-            />
-            <TextField
-              label="URL"
-              value={server.url ?? ""}
-              disabled={!isOperator}
-              onChange={(v) => update(index, { url: v })}
-            />
-            <CheckboxField
-              label="Enabled"
-              checked={server.enabled}
-              disabled={!isOperator}
-              onChange={(v) => update(index, { enabled: v })}
-            />
-          </div>
-        </div>
-      ))}
-      <button class="admin-btn admin-btn--secondary" disabled={!isOperator} onClick={add}>
-        Add MCP server
-      </button>
     </div>
   );
 }
@@ -1738,7 +1215,7 @@ function UiSection({
       </div>
       <p class="admin-muted">
         "Opening message" runs one real AI turn as the chat opens, so the bot can greet people
-        with buttons instead of the fixed greeting above. It costs one request per visitor who
+        with buttons instead of the fixed opening line (AI Prompt tab). It costs one request per visitor who
         opens the widget, including those who never type. Ignored when you've set a menu flow —
         that's already instant and free.
       </p>
@@ -1758,6 +1235,31 @@ function UiSection({
         onChange={(v) => onChange({ ...value, max_cards: v })}
         error={errors.get("ui.max_cards")}
       />
+      <div class="admin-field">
+        <label>Show tool calls</label>
+        <div class="admin-segmented" role="radiogroup" aria-label="Show tool calls">
+          {(["none", "chat", "voice", "both"] as ToolCallsMode[]).map((mode) => (
+            <button
+              type="button"
+              key={mode}
+              role="radio"
+              aria-checked={(value.show_tool_calls || "none") === mode}
+              class={`admin-segmented-option${
+                (value.show_tool_calls || "none") === mode ? " admin-segmented-option--on" : ""
+              }`}
+              onClick={() => onChange({ ...value, show_tool_calls: mode })}
+            >
+              {mode === "none" ? "None" : mode === "both" ? "Both" : mode[0].toUpperCase() + mode.slice(1)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p class="admin-muted">
+        Shows a small live row for each tool the bot calls (its name, which MCP server it went
+        through, a spinner, then ✓ and how long it took) in the chat widget, on the voice page,
+        both, or neither. It is never spoken aloud and never shows what the tool was sent or
+        returned. Good for demos and debugging; most real guests don't need it.
+      </p>
     </div>
   );
 }
@@ -1780,14 +1282,24 @@ function ChannelsSection({
         <CheckboxField
           label="Chat enabled"
           checked={value.chat.enabled}
-          onChange={(v) => onChange({ ...value, chat: { enabled: v } })}
+          onChange={(v) => onChange({ ...value, chat: { ...value.chat, enabled: v } })}
         />
         <CheckboxField
           label="Voice enabled"
           checked={value.voice.enabled}
-          onChange={(v) => onChange({ ...value, voice: { enabled: v } })}
+          onChange={(v) => onChange({ ...value, voice: { ...value.voice, enabled: v } })}
+        />
+        <CheckboxField
+          label="Public voice link"
+          checked={!!value.voice.public_link}
+          onChange={(v) => onChange({ ...value, voice: { ...value.voice, public_link: v } })}
         />
       </div>
+      <p class="admin-muted">
+        <strong>Public voice link</strong> serves <code>/bot/&lt;widget key&gt;/voice</code> (the
+        "live voice" link in Deploy). Off by default: widget keys are public, and every minute on
+        that page is billed by the speech providers.
+      </p>
     </div>
   );
 }

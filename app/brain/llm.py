@@ -94,6 +94,9 @@ def _build_google(settings: Settings) -> BaseChatModel:  # pragma: no cover - op
         raise LLMNotConfiguredError('pip install -e ".[google]"') from exc
 
     logger.debug("building ChatGoogleGenerativeAI model=%s", settings.google_model)
+    extra: dict = {}
+    if settings.google_thinking_level is not None:
+        extra["thinking_level"] = settings.google_thinking_level
     return ChatGoogleGenerativeAI(
         model=settings.google_model,
         google_api_key=settings.google_api_key,
@@ -102,6 +105,7 @@ def _build_google(settings: Settings) -> BaseChatModel:  # pragma: no cover - op
         max_output_tokens=settings.llm_max_tokens,
         max_retries=settings.llm_max_retries,
         timeout=settings.llm_timeout_seconds,
+        **extra,
     )
 
 

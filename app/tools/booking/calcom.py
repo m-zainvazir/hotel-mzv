@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 _SLOTS_API_VERSION = "2024-09-04"
 _BOOKINGS_API_VERSION = "2024-08-13"
 _SCHEDULES_API_VERSION = "2024-06-11"
+_EVENT_TYPES_API_VERSION = "2024-06-14"
 
 _SLOT_UNAVAILABLE_MARKERS = ("already booked", "no longer available", "slot", "conflict")
 
@@ -194,14 +195,13 @@ class CalcomBookingProvider(BookingProvider):
         time do you open?" from the same source that decides what it can
         actually book.
 
-        Reads the tenant's *default* schedule rather than the event type's,
-        because `GET /v2/event-types/{id}` returns only a `scheduleId` and
-        resolving it would cost a second round trip for a value that is the
-        default on every account this has been used against. A tenant whose
-        event type deliberately runs on a non-default schedule will see the
-        default one quoted here while `check_availability` keeps booking
-        correctly against the real one — worth revisiting if that ever
-        happens, and harmless until it does.
+        Prefers the event type's own schedule over the account default —
+        one account can host several bots on different schedules
+        (harbor-view-suites' maintenance hours share an account with
+        hotel-mzv's front desk). The `GET /v2/event-types/{id}` round trip
+        that costs is only paid when the account actually has more than one
+        schedule; with one, there is nothing to choose between. Any failure
+        resolving the event type falls back to the default.
         """
         data = await self._request(
             "GET",
@@ -209,7 +209,23 @@ class CalcomBookingProvider(BookingProvider):
             tenant_id=tenant.tenant_id,
             headers={"cal-api-version": _SCHEDULES_API_VERSION},
         )
-        return _schedule_from_calcom(data)
+        prefer = None
+        if isinstance(data, list) and len(data) > 1 and tenant.booking.event_type_id:
+            try:
+                event_type = await self._request(
+                    "GET",
+                    f"/event-types/{tenant.booking.event_type_id}",
+                    tenant_id=tenant.tenant_id,
+                    headers={"cal-api-version": _EVENT_TYPES_API_VERSION},
+                )
+                prefer = _schedule_id_of(event_type)
+            except BookingError as exc:
+                logger.warning(
+                    "could not read event type for tenant=%s, quoting the default schedule: %s",
+                    tenant.tenant_id,
+                    exc,
+                )
+        return _schedule_from_calcom(data, prefer_id=prefer)
 
     # --- mutations ---------------------------------------------------------
 
@@ -461,7 +477,9 @@ def _parse_calcom_datetime(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _schedule_from_calcom(data: Any) -> AvailabilitySchedule | None:
+def _schedule_from_calcom(
+    data: Any, *, prefer_id: int | None = None
+) -> AvailabilitySchedule | None:
     """Map a Cal.com schedule payload onto the provider-neutral shape.
 
     Serves BOTH Cal.com transports, which hand over the same fields in
@@ -496,7 +514,11 @@ def _schedule_from_calcom(data: Any) -> AvailabilitySchedule | None:
     if not schedules:
         return None
 
-    chosen = next((s for s in schedules if s.get("isDefault")), schedules[0])
+    chosen = (
+        next((s for s in schedules if prefer_id is not None and s.get("id") == prefer_id), None)
+        or next((s for s in schedules if s.get("isDefault")), None)
+        or schedules[0]
+    )
     windows = [
         ScheduleWindow(
             days=list(rule.get("days") or []),
@@ -514,6 +536,16 @@ def _schedule_from_calcom(data: Any) -> AvailabilitySchedule | None:
         name=str(chosen.get("name") or ""),
         source="calcom",
     )
+
+
+def _schedule_id_of(data: Any) -> int | None:
+    """`scheduleId` from an event-type payload (REST or MCP, envelope or
+    not). None means the event type uses the account default."""
+    if not isinstance(data, dict):
+        return None
+    inner = data.get("data", data)
+    value = inner.get("scheduleId") if isinstance(inner, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _placeholder_email(phone: str, settings: Settings) -> str:

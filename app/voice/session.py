@@ -31,6 +31,8 @@ from typing import Any, Protocol
 
 from app.brain.runner import stream_turn
 from app.brain.sanitize import _SENTENCE_END
+from app.brain.tool_activity import shows_tool_calls, tool_activity
+from app.brain.warmup import schedule_warmup
 from app.config import Settings, get_settings
 from app.tenancy.models import TenantConfig
 from app.voice import protocol
@@ -232,6 +234,10 @@ class VoiceSession:
     # --- lifecycle ---------------------------------------------------------
 
     async def start(self) -> None:
+        # The socket opens when the page loads, before anyone speaks: warm
+        # the tenant's MCP tools and opening hours now, so the first turn
+        # doesn't spend ~8s on them before the model's first token.
+        schedule_warmup(self.tenant)
         await self.transport.send_json(
             protocol.ready(
                 tenant_id=self.tenant.tenant_id,
@@ -598,6 +604,8 @@ class VoiceSession:
             await self._set_state("thinking")
             record.stt_final_ms = (perf_counter() - started) * 1000
 
+            show_tools = shows_tool_calls(self.tenant, "voice")
+            tool_starts: dict[str, list[float]] = {}
             async for event in stream_turn(
                 text=text,
                 tenant_id=self.tenant.tenant_id,
@@ -611,10 +619,17 @@ class VoiceSession:
                     )
                     continue
                 if not event.is_spoken:
-                    # Tool events are logged and nothing else. Letting one
-                    # reach audio is how a caller ends up hearing raw tool
-                    # output read aloud.
+                    # Tool events never reach audio — letting one is how a
+                    # caller ends up hearing raw tool output read aloud. When
+                    # `ui.show_tool_calls` asks for it, a sanitized visual of
+                    # the call goes to the page as a text frame instead.
                     logger.debug("voice turn %s: %s %s", self.turn, event.type, event.tool)
+                    if show_tools:
+                        activity = tool_activity(
+                            event, self.tenant, started_at=tool_starts, now=perf_counter()
+                        )
+                        if activity is not None:
+                            await self.transport.send_json(protocol.tool(activity, self.turn))
                     continue
                 if event.type == "token":
                     answered = True

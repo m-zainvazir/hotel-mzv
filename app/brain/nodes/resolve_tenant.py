@@ -26,7 +26,7 @@ async def resolve_tenant(state: ReceptionistState, config: RunnableConfig) -> di
             "name": tenant.name,
             "trade": tenant.trade,
             "timezone": tenant.timezone,
-            "greeting": tenant.greeting,
+            "greeting": tenant.opening_line,
             "services": [s.slug for s in tenant.services],
         },
     }

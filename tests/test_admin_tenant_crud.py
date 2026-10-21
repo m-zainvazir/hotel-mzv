@@ -513,12 +513,15 @@ class TestCreateTenantRoute:
         assert booking["provider"] == "mcp_calcom"
         assert booking["event_type_id"] == 6446177
 
-    def test_no_event_type_stays_on_the_simulated_calendar(self, admin_client, monkeypatch):
-        """The editable hours grid has to keep working for a bot with no
-        calendar behind it — that's the whole not-connected path."""
+    def test_no_event_type_means_no_calendar(self, admin_client, monkeypatch):
+        """Phase 9.6: hours are gone from the product, so a bot with nothing
+        connected has no calendar at all (`provider: "none"`) rather than a
+        simulated one fed by an hours grid nobody can see any more."""
         response = self._create(admin_client, monkeypatch)
 
-        assert response.json()["config"]["booking"]["provider"] == "stub"
+        config = response.json()["config"]
+        assert config["booking"]["provider"] == "none"
+        assert config["hours"] == {}
 
     def test_a_template_keeps_its_own_booking_fields(self, admin_client, monkeypatch):
         """`require_address` is trade-specific (a plumber travels to you, a
@@ -687,14 +690,23 @@ class TestCreateTenantRoute:
             "leak-repair",
         }
 
-    def test_cloning_a_calcom_tenant_with_no_per_service_override_422s(self, admin_client):
-        """A real edge case, not a made-up one: clone clears
-        `booking.event_type_id` (Step B4's exact field list) but leaves
-        `booking.provider` alone, so cloning a calcom tenant whose services
-        have no event_type_id override of their own correctly fails
-        Pydantic's own `_calcom_tenants_declare_event_types` validator — the
-        operator needs to set a new event type before this tenant can go
-        live, exactly as it would for a hand-authored calcom tenant."""
+    def test_cloning_a_calcom_tenant_without_an_event_type_has_no_calendar(
+        self, admin_client, monkeypatch
+    ):
+        """Phase 9.6: a clone never inherits its source's calendar — the
+        source's Cal.com grant lives in Vault under the *source's* id, so an
+        inherited `mcp_calcom` provider could never have connected anyway. It
+        used to 422 on `_calcom_tenants_declare_event_types`; now it simply
+        starts with no calendar until one is connected."""
+
+        async def _fake_create(config, *, client=None):
+            return config
+
+        async def _fake_version(tenant_id, *, client=None):
+            return "v1"
+
+        monkeypatch.setattr(admin_module.tenancy_admin, "create_tenant", _fake_create)
+        monkeypatch.setattr(admin_module.tenancy_admin, "get_tenant_version", _fake_version)
         response = admin_client.post(
             "/admin/api/tenants",
             json={
@@ -708,7 +720,8 @@ class TestCreateTenantRoute:
             },
             headers=_bearer(),
         )
-        assert response.status_code == 422
+        assert response.status_code == 201, response.text
+        assert response.json()["config"]["booking"]["provider"] == "none"
 
     def test_clone_unknown_source_422s(self, admin_client):
         response = admin_client.post(

@@ -603,3 +603,132 @@ class TestHandshakeAuthRecovery:
 
         assert not _connect_failure_is_auth(ConnectionError("dead server"))
         assert not _connect_failure_is_auth(TimeoutError("too slow"))
+
+
+class TestRescheduleKeepsTheUidCurrent:
+    """Cal.com does not move a booking — it cancels the old one and creates a
+    new one with a NEW uid. The response used to be discarded, so
+    `calendar_event_id` kept pointing at the cancelled original and the next
+    cancel came back a flat 400. Found the first time anything called these
+    at all (Phase 9 Part A shipped them with nothing exercising them)."""
+
+    async def test_the_new_uid_replaces_the_old_one(self, hotel):
+        from datetime import timedelta
+
+        from app.db.memory_store import InMemoryStore
+        from app.db.models import Job
+
+        tenant = _hotel_mcp(hotel)
+        store = InMemoryStore()
+        start = datetime.now(tenant.tz) + timedelta(days=1)
+        job = store.add(
+            Job(
+                tenant_id=tenant.tenant_id,
+                customer_name="Zain",
+                customer_phone="+923001234567",
+                address="",
+                service_slug="spa-treatment",
+                service_name="Spa treatment",
+                scheduled_start=start,
+                scheduled_end=start + timedelta(minutes=30),
+                calendar_event_id="old-uid",
+            )
+        )
+        session = _FakeSession(_ok({"uid": "new-uid", "status": "accepted"}))
+        provider = McpBookingProvider(session=session, settings=_settings(), store=store)
+
+        moved = await provider.reschedule(tenant, job.id, start + timedelta(hours=2))
+
+        name, arguments = session.calls[0]
+        assert name == "reschedule_booking"
+        assert arguments["bookingUid"] == "old-uid"  # addressed by the old one...
+        assert moved.calendar_event_id == "new-uid"  # ...and now holds the new one
+        assert store.get(tenant.tenant_id, job.id).calendar_event_id == "new-uid"
+
+    async def test_a_response_without_a_uid_keeps_the_old_one_and_warns(self, hotel, caplog):
+        """Never blank the id on a surprise: a stale uid is recoverable, a
+        missing one leaves the booking unreachable forever."""
+        import logging
+        from datetime import timedelta
+
+        from app.db.memory_store import InMemoryStore
+        from app.db.models import Job
+
+        tenant = _hotel_mcp(hotel)
+        store = InMemoryStore()
+        start = datetime.now(tenant.tz) + timedelta(days=1)
+        job = store.add(
+            Job(
+                tenant_id=tenant.tenant_id,
+                customer_name="Zain",
+                customer_phone="+923001234567",
+                address="",
+                service_slug="spa-treatment",
+                service_name="Spa treatment",
+                scheduled_start=start,
+                scheduled_end=start + timedelta(minutes=30),
+                calendar_event_id="old-uid",
+            )
+        )
+        session = _FakeSession(_ok({"status": "accepted"}))
+        provider = McpBookingProvider(session=session, settings=_settings(), store=store)
+
+        with caplog.at_level(logging.WARNING, logger="app.tools.booking.mcp_calcom"):
+            moved = await provider.reschedule(tenant, job.id, start + timedelta(hours=2))
+
+        assert moved.calendar_event_id == "old-uid"
+        assert any("returned no uid" in r.message for r in caplog.records)
+
+
+def _schedule(schedule_id: int, name: str, start: str, *, default: bool) -> dict[str, Any]:
+    return {
+        "id": schedule_id,
+        "name": name,
+        "timeZone": "Asia/Karachi",
+        "isDefault": default,
+        "availability": [{"days": ["Monday"], "startTime": start, "endTime": "22:00"}],
+    }
+
+
+class TestAvailabilitySchedule:
+    """One Cal.com account can host several bots, each on its own schedule —
+    found live when harbor-view-suites (maintenance, 08:00) quoted its
+    account's default schedule (hotel-mzv's front desk, 07:00)."""
+
+    async def test_the_event_types_own_schedule_wins_over_the_default(self, hotel):
+        session = _FakeSession(
+            _ok({"id": 1234, "scheduleId": 77}),
+            _ok(_schedule(77, "Maintenance", "08:00", default=False)),
+        )
+        schedule = await McpBookingProvider(session=session).availability_schedule(
+            _hotel_mcp(hotel)
+        )
+
+        assert schedule.name == "Maintenance"
+        assert session.calls == [
+            ("get_event_type", {"eventTypeId": 1234}),
+            ("get_schedule", {"scheduleId": 77}),
+        ]
+
+    async def test_no_explicit_schedule_falls_back_to_the_default(self, hotel):
+        session = _FakeSession(
+            _ok({"id": 1234, "scheduleId": None}),
+            _ok(_schedule(1, "Front desk", "07:00", default=True)),
+        )
+        schedule = await McpBookingProvider(session=session).availability_schedule(
+            _hotel_mcp(hotel)
+        )
+
+        assert schedule.name == "Front desk"
+        assert [name for name, _ in session.calls] == ["get_event_type", "get_default_schedule"]
+
+    async def test_a_failed_event_type_read_still_quotes_the_default(self, hotel):
+        session = _FakeSession(
+            _error("not found"),
+            _ok(_schedule(1, "Front desk", "07:00", default=True)),
+        )
+        schedule = await McpBookingProvider(session=session).availability_schedule(
+            _hotel_mcp(hotel)
+        )
+
+        assert schedule.name == "Front desk"

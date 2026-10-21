@@ -39,3 +39,23 @@ def tenant_from_config(config: RunnableConfig | None) -> TenantConfig:
 
 def channel_from_config(config: RunnableConfig | None) -> str:
     return str(configurable(config).get("channel") or "chat")
+
+
+def record_channel_from_config(config: RunnableConfig | None) -> str:
+    """The channel a booking or escalation is RECORDED under.
+
+    Phase 9.5: a WhatsApp turn is brain channel "chat" (D1), but `jobs` and
+    `escalations` should say "whatsapp" so the analytics that already group
+    by channel show it. Never use this to choose behaviour — the escalator
+    and every tool binding go by `channel_from_config`.
+    """
+    values = configurable(config)
+    if values.get("surface") == "whatsapp":
+        return "whatsapp"
+    return str(values.get("channel") or "chat")
+
+
+def caller_number_from_config(config: RunnableConfig | None) -> str | None:
+    """The customer's own number when the channel knows it (WhatsApp)."""
+    value = configurable(config).get("caller_number")
+    return str(value) if value else None

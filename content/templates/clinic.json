@@ -7,31 +7,8 @@
   "phone_numbers": [],
   "widget_keys": [],
   "greeting": "Thanks for calling — how can I help you today?",
-  "persona": "Reassuring, professional, and clear. Speaks plainly about appointments and never gives medical advice.",
-  "hours": {
-    "monday": {
-      "open": "08:00:00",
-      "close": "17:00:00"
-    },
-    "tuesday": {
-      "open": "08:00:00",
-      "close": "17:00:00"
-    },
-    "wednesday": {
-      "open": "08:00:00",
-      "close": "17:00:00"
-    },
-    "thursday": {
-      "open": "08:00:00",
-      "close": "17:00:00"
-    },
-    "friday": {
-      "open": "08:00:00",
-      "close": "15:00:00"
-    },
-    "saturday": null,
-    "sunday": null
-  },
+  "persona": "",
+  "hours": {},
   "services": [
     {
       "slug": "new-patient-consultation",
@@ -96,7 +73,7 @@
     "allow_warm_transfer": true
   },
   "booking": {
-    "provider": "stub",
+    "provider": "none",
     "calendar_id": null,
     "event_type_id": null,
     "booking_field_map": {},

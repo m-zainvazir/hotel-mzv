@@ -7,16 +7,8 @@
   "phone_numbers": [],
   "widget_keys": [],
   "greeting": "Thanks for calling — how can I help you today?",
-  "persona": "Warm, composed and genuinely hospitable. Sounds like a senior front-desk manager who has looked after thousands of guests. Never uses jargon unless the caller does first.",
-  "hours": {
-    "monday": { "open": "07:00:00", "close": "22:00:00" },
-    "tuesday": { "open": "07:00:00", "close": "22:00:00" },
-    "wednesday": { "open": "07:00:00", "close": "22:00:00" },
-    "thursday": { "open": "07:00:00", "close": "22:00:00" },
-    "friday": { "open": "07:00:00", "close": "22:00:00" },
-    "saturday": { "open": "07:00:00", "close": "22:00:00" },
-    "sunday": { "open": "07:00:00", "close": "22:00:00" }
-  },
+  "persona": "",
+  "hours": {},
   "services": [
     {
       "slug": "room-reservation",
@@ -25,7 +17,14 @@
       "duration_minutes": 30,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["book a room", "reservation", "stay", "vacancy", "suite", "overnight"],
+      "aliases": [
+        "book a room",
+        "reservation",
+        "stay",
+        "vacancy",
+        "suite",
+        "overnight"
+      ],
       "event_type_id": null
     },
     {
@@ -35,7 +34,13 @@
       "duration_minutes": 90,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["table", "dinner", "lunch", "restaurant", "book a table"],
+      "aliases": [
+        "table",
+        "dinner",
+        "lunch",
+        "restaurant",
+        "book a table"
+      ],
       "event_type_id": null
     },
     {
@@ -45,7 +50,13 @@
       "duration_minutes": 60,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["massage", "spa", "facial", "treatment", "sauna"],
+      "aliases": [
+        "massage",
+        "spa",
+        "facial",
+        "treatment",
+        "sauna"
+      ],
       "event_type_id": null
     }
   ],
@@ -72,7 +83,7 @@
     "allow_warm_transfer": false
   },
   "booking": {
-    "provider": "stub",
+    "provider": "none",
     "calendar_id": null,
     "event_type_id": null,
     "booking_field_map": {},

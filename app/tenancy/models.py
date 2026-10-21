@@ -82,6 +82,21 @@ class EmergencyPolicy(BaseModel):
     #: alert `escalation_phone` by SMS either way; this only controls whether
     #: the assistant is allowed to promise — and attempt — a live handoff.
     allow_warm_transfer: bool = True
+    #: Phrases that mean "this needs a person, not the bot" (billing
+    #: disputes, refunds, "let me speak to a manager"). Same matcher as
+    #: `keywords`, run before the model, but NOT an emergency: no safety line,
+    #: and the flag lasts one turn instead of the whole call. It exists
+    #: because a model told "hand this to staff" in a long prompt will
+    #: sometimes *say* "I'll pass this on" without calling escalate — measured
+    #: at 1 in 4, then 1 in 6 with a stronger prompt — and that is a promise
+    #: nobody keeps. A matched phrase puts the instruction at the top of that
+    #: turn's rules, the mechanism that keeps the gas-leak path reliable.
+    handoff_keywords: list[str] = Field(default_factory=list)
+    #: Where an escalation alert goes — every listed channel fires, in
+    #: parallel, each isolated from the others (app/tools/messaging/alerts.py).
+    #: "sms" texts `escalation_phone` via the tenant's notifier; "slack" and
+    #: "ntfy" read their destination from the tenant's Vault secrets.
+    alert_channels: list[Literal["sms", "slack", "ntfy"]] = Field(default_factory=lambda: ["sms"])
 
 
 class BookingSettings(BaseModel):
@@ -93,7 +108,14 @@ class BookingSettings(BaseModel):
     #: separate "supabase" option — that would be the same provider under a
     #: second name, the two-sources-of-truth trap Phase 3 already removed
     #: `booking_provider` for (see CLAUDE.md).
-    provider: Literal["stub", "google", "calcom", "mcp_calcom"] = "stub"
+    #: "none" (Phase 9.6) is "no calendar connected": the booking tools are
+    #: not bound at all, and the prompt tells the model to take the caller's
+    #: details and hand them to staff instead (`native_tools_for`,
+    #: `render_system_prompt`). It is what new bots and every template start
+    #: on. "stub" stays the model default only so configs written before 9.6
+    #: — and the whole test suite — keep their meaning; the panel no longer
+    #: offers it.
+    provider: Literal["none", "stub", "google", "calcom", "mcp_calcom"] = "stub"
     calendar_id: str | None = None
     #: Cal.com only: the tenant-wide event type, normally configured with
     #: multiple durations enabled so one event type serves every service.
@@ -115,6 +137,21 @@ class BookingSettings(BaseModel):
     lead_time_hours: int = Field(default=2, ge=0, le=24 * 14)
     horizon_days: int = Field(default=10, gt=0, le=90)
     max_slots_returned: int = Field(default=3, gt=0, le=10)
+    #: Hand the caller a four-digit reference (1000, 1001, ... restarting
+    #: each date) they can quote to change or cancel.
+    #:
+    #: **On for every bot**, including the stub provider: the number is the
+    #: job's position among that date's bookings in *our* `jobs` table
+    #: (`app/tools/booking/reference.py`), never anything a calendar hands
+    #: back, so it is provider-independent by construction — Cal.com, the
+    #: stub, and any future Calendly/Google provider all behave identically.
+    #: There is no compatibility subset to gate on.
+    #:
+    #: Derived rather than stored, so enabling it needs no migration and no
+    #: backfill: bookings made before this existed already *have* a
+    #: reference, they were simply never told it. Left as a field so a bot
+    #: whose callers shouldn't hear one can turn it off.
+    reference_ids: bool = True
 
 
 class NotificationSettings(BaseModel):
@@ -276,6 +313,111 @@ class McpServerConfig(BaseModel):
         return self
 
 
+_REST_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+_REST_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
+_SECRET_REF_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+class RestToolParam(BaseModel):
+    """One argument the model fills in when it calls a REST tool."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    type: Literal["string", "number", "integer", "boolean"] = "string"
+    #: Where the value goes: a `{name}` placeholder in the URL path, the query
+    #: string, or a field of the JSON body (POST/PUT/PATCH only).
+    location: Literal["path", "query", "body"] = "query"
+    required: bool = True
+    #: What the model reads to know what to put here — the most important
+    #: field on the whole tool.
+    description: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _legal_name(cls, value: str) -> str:
+        if not _REST_PARAM_NAME_RE.match(value):
+            raise ValueError(f"parameter name {value!r} must match {_REST_PARAM_NAME_RE.pattern}")
+        return value
+
+
+class RestToolConfig(BaseModel):
+    """Phase 9.6 — an HTTP endpoint this bot may call as a tool.
+
+    The long tail beside MCP (CLAUDE.md convention #2): anything with an HTTP
+    API becomes a tool without anyone writing code. The model sees it as
+    `api_<name>`. Every safety property is enforced in
+    `app/external/rest.py`, not here: private addresses are refused at call
+    time, redirects are never followed, the credential is substituted from
+    Vault at call time and never logged, and the response reaches the model
+    truncated and marked as untrusted data.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str
+    enabled: bool = True
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] = "GET"
+    #: https only. May contain `{param}` placeholders for `location: "path"`
+    #: params, and `${secret}` (e.g. an API key in the query string).
+    url: str
+    #: Values may contain `${secret}`, e.g. `"Authorization": "Bearer ${secret}"`.
+    headers: dict[str, str] = Field(default_factory=dict)
+    #: The Vault key `${secret}` is read from — a reference, never the value.
+    auth_secret_ref: str | None = None
+    params: list[RestToolParam] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=8.0, gt=0, le=30)
+
+    @property
+    def tool_name(self) -> str:
+        return f"api_{self.name}"
+
+    @field_validator("name")
+    @classmethod
+    def _legal_name(cls, value: str) -> str:
+        """It becomes part of a tool name, and every LLM provider rejects the
+        whole request for an illegal one — fail at config load instead."""
+        if not _REST_TOOL_NAME_RE.match(value):
+            raise ValueError(f"REST tool name {value!r} must match {_REST_TOOL_NAME_RE.pattern}")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _https_only(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("REST tool URLs must start with https://")
+        return value
+
+    @field_validator("auth_secret_ref")
+    @classmethod
+    def _legal_secret_ref(cls, value: str | None) -> str | None:
+        if value is not None and not _SECRET_REF_RE.match(value):
+            raise ValueError(f"secret name {value!r} must match {_SECRET_REF_RE.pattern}")
+        return value
+
+    @model_validator(mode="after")
+    def _params_fit_the_request(self) -> RestToolConfig:
+        names = [p.name for p in self.params]
+        if len(names) != len(set(names)):
+            raise ValueError(f"REST tool {self.name!r} has duplicate parameter names")
+        for param in self.params:
+            if param.location == "path" and "{" + param.name + "}" not in self.url:
+                raise ValueError(
+                    f"path parameter {param.name!r} has no {{{param.name}}} in the URL"
+                )
+            if param.location == "body" and self.method in ("GET", "DELETE"):
+                raise ValueError(
+                    f"parameter {param.name!r} is a body field, but {self.method} has no body"
+                )
+        uses_secret = "${secret}" in self.url or any(
+            "${secret}" in v for v in self.headers.values()
+        )
+        if uses_secret and not self.auth_secret_ref:
+            raise ValueError(f"REST tool {self.name!r} uses ${{secret}} but names no secret")
+        return self
+
+
 _LINK_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 
 
@@ -424,6 +566,12 @@ class UiSettings(BaseModel):
     #: never type anything; turn it off for a high-traffic embed where the
     #: static greeting is enough.
     opening_turn: bool = True
+    #: Show a small live visual of each tool call (name, MCP server, a
+    #: spinner, then ✓/✗ and how long it took) on chat, voice, both or
+    #: neither. Never spoken, and never shows arguments or results — those
+    #: carry guest details and SQL (app/brain/tool_activity.py). Off by
+    #: default: it's a demo/debug aid, not something a hotel guest needs.
+    show_tool_calls: Literal["none", "chat", "voice", "both"] = "none"
 
 
 class ChannelToggle(BaseModel):
@@ -436,6 +584,19 @@ class ChannelToggle(BaseModel):
     enabled: bool = True
 
 
+class VoiceChannelToggle(ChannelToggle):
+    """`channels.voice`, plus the public "Share voice agent" link.
+
+    `public_link` is OFF by default, unlike the chat share link, for a money
+    reason: `/bot/{widget_key}/voice` is addressed by the widget key, which is
+    public by construction (it sits in every client's page source), and every
+    minute on it bills Deepgram + Cartesia. On by default would mean anyone
+    who has read one client's HTML can run up that client's voice bill.
+    """
+
+    public_link: bool = False
+
+
 class ChannelSettings(BaseModel):
     """Phase 9.1 — per-channel kill switches. Defaults true/true, so no
     existing tenant's behaviour changes and no test needs updating."""
@@ -443,7 +604,112 @@ class ChannelSettings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     chat: ChannelToggle = Field(default_factory=ChannelToggle)
-    voice: ChannelToggle = Field(default_factory=ChannelToggle)
+    voice: VoiceChannelToggle = Field(default_factory=VoiceChannelToggle)
+
+    @field_validator("voice", mode="before")
+    @classmethod
+    def _accept_a_plain_toggle(cls, value: object) -> object:
+        # `voice` was a bare `ChannelToggle` before `public_link` existed;
+        # code (and tests) that still build one must keep working.
+        if isinstance(value, ChannelToggle) and not isinstance(value, VoiceChannelToggle):
+            return VoiceChannelToggle(enabled=value.enabled)
+        return value
+
+
+_META_ID_RE = re.compile(r"^\d{5,32}$")
+
+
+class WhatsAppSettings(BaseModel):
+    """Phase 9.5 — this bot's WhatsApp number (Meta Cloud API).
+
+    Off by default, so every existing bot inherits a disabled section with no
+    edit. `hosting` is the Option A / Option B switch (plans/phase9.5-whatsapp-
+    deployment.md): "platform" means the number is registered in OUR Meta
+    business portfolio and sends with our shared system-user token unless the
+    bot has its own; "client" means the number lives in the client's own
+    portfolio, connected through Embedded Signup, and sends ONLY with that
+    client's token from Vault — never a shared fallback, which would send as
+    the wrong business (app/channels/whatsapp_tokens.py).
+
+    `phone_number_id` is the routing key, never `display_phone_number`: it is
+    what Meta's webhook carries, and two bots claiming one is a cross-tenant
+    leak, so lookups fail closed on ambiguity (app/tenancy/repository.py).
+    Rides inside the `config` JSONB (outside `_TENANT_COLUMNS`), so no
+    migration.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = False
+    hosting: Literal["platform", "client"] = "platform"
+    phone_number_id: str | None = None
+    #: Digits only, for display and the wa.me link. Never routed on.
+    display_phone_number: str | None = None
+    #: The WABA id — Meta renamed it the "Messaging account" (Sep 2026).
+    #: Holds templates, billing and the webhook subscription.
+    messaging_account_id: str | None = None
+    #: Meta's new per-number WhatsApp account (WAAC) id. Not issued until
+    #: Meta's "Phase 2" (H1 2027); required in API paths from "Phase 3"
+    #: (H1 2028). Stored now so that cutover is data, not a migration.
+    whatsapp_account_id: str | None = None
+    #: Numbers this bot used to answer on (Option A → B, path B1). Inbound on
+    #: one gets a fixed "we've moved" reply, never a model turn.
+    previous_phone_number_ids: list[str] = Field(default_factory=list)
+    #: Option B only: the client's WhatsApp Business app stays live on the
+    #: same number, so staff replies there pause the bot.
+    coexistence: bool = False
+    human_pause_minutes: int = Field(default=30, ge=1, le=1440)
+    #: Silence that ends a conversation; the next message starts a new
+    #: session and a new thread. 24h matches Meta's customer service window.
+    session_idle_hours: int = Field(default=24, ge=1, le=168)
+    #: Spend caps — a public number billed per message is a spend hole.
+    max_turns_per_user_per_hour: int = Field(default=30, ge=1, le=1000)
+    max_turns_per_day: int = Field(default=2000, ge=1, le=1_000_000)
+    #: A delivery older than this (Meta replays after an outage) is answered
+    #: with an apology prefix rather than as if it were asked just now.
+    stale_after_minutes: int = Field(default=10, ge=1, le=1380)
+    #: The tap-to-open label on a WhatsApp list message (Meta: max 20 chars).
+    list_button_label: str = Field(default="Options", min_length=1, max_length=20)
+
+    @field_validator(
+        "phone_number_id", "messaging_account_id", "whatsapp_account_id", "display_phone_number"
+    )
+    @classmethod
+    def _meta_id_digits(cls, value: str | None) -> str | None:
+        if value is not None and not _META_ID_RE.match(value):
+            raise ValueError(f"{value!r} must be digits only (Meta ids and E.164 digits, no '+')")
+        return value
+
+    @field_validator("previous_phone_number_ids")
+    @classmethod
+    def _previous_ids_digits(cls, value: list[str]) -> list[str]:
+        bad = [v for v in value if not _META_ID_RE.match(v)]
+        if bad:
+            raise ValueError(f"previous_phone_number_ids must be digits only: {bad}")
+        return value
+
+    @model_validator(mode="after")
+    def _consistent(self) -> WhatsAppSettings:
+        if self.enabled and self.phone_number_id is None:
+            raise ValueError("whatsapp.enabled needs whatsapp.phone_number_id")
+        if self.coexistence and self.hosting != "client":
+            raise ValueError(
+                "whatsapp.coexistence is only possible on hosting 'client' (Option B) — "
+                "a number in our own portfolio has no WhatsApp Business app on it"
+            )
+        if self.phone_number_id is not None and self.phone_number_id in (
+            self.previous_phone_number_ids
+        ):
+            raise ValueError("whatsapp.phone_number_id is also listed as a previous number")
+        return self
+
+    def routes(self, phone_number_id: str) -> Literal["live", "moved"] | None:
+        """How this bot answers a message sent to `phone_number_id`."""
+        if phone_number_id == self.phone_number_id:
+            return "live"
+        if phone_number_id in self.previous_phone_number_ids:
+            return "moved"
+        return None
 
 
 class TenantConfig(BaseModel):
@@ -479,7 +745,14 @@ class TenantConfig(BaseModel):
     phone_numbers: list[str] = Field(default_factory=list)
     widget_keys: list[str] = Field(default_factory=list)
 
-    greeting: str
+    #: The opening line, said the instant a call or chat starts — no model
+    #: involved, so it costs no latency. Edited on the AI Prompt tab since
+    #: Phase 9.6, not Config. Empty falls back to `opening_line`'s default,
+    #: so no channel is ever left with nothing to say.
+    greeting: str = ""
+    #: Phase 9.6: no longer edited anywhere — a bot's personality belongs in
+    #: its prompt. Kept so configs that still carry one keep rendering it
+    #: through `${persona}` rather than silently losing it.
     persona: str = ""
     #: Full replacement for content/system-prompt.md's shared ${placeholder}
     #: template, scoped to this tenant only (Phase 8 admin panel's "AI
@@ -496,6 +769,9 @@ class TenantConfig(BaseModel):
     vapi: VapiSettings = Field(default_factory=VapiSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
+    #: Phase 9.6 — HTTP endpoints this bot may call as tools. Rides in the
+    #: `config` JSONB (outside `_TENANT_COLUMNS`), so no migration.
+    rest_tools: list[RestToolConfig] = Field(default_factory=list)
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     #: Phase 9.1 — the catalog `offer_actions` resolves slugs against. Round-
     #: trips inside the `config` JSONB automatically (it's outside
@@ -510,6 +786,8 @@ class TenantConfig(BaseModel):
     #: changes at all.
     flows: list[FlowNode] = Field(default_factory=list)
     ui: UiSettings = Field(default_factory=UiSettings)
+    #: Phase 9.5 — this bot's WhatsApp number. JSONB, no migration.
+    whatsapp: WhatsAppSettings = Field(default_factory=WhatsAppSettings)
     #: What to do when `system_prompt_override` is set but omits the
     #: `${links}` / `${flows}` / `${cards_rule}` placeholders — the normal
     #: case for a prompt pasted in from another platform, which is exactly
@@ -522,6 +800,19 @@ class TenantConfig(BaseModel):
     #: prompt stating the wrong day is a correctness bug rather than a
     #: missed feature. See app/brain/prompts/system.py::_with_live_time.
     prompt_augmentation: Literal["auto_append", "placeholder_only"] = "auto_append"
+
+    @property
+    def opening_line(self) -> str:
+        """What every channel says first. Never empty."""
+        return (self.greeting or "").strip() or (
+            f"Hi, thanks for contacting {self.name}. How can I help you today?"
+        )
+
+    @property
+    def has_calendar(self) -> bool:
+        """False when no calendar is connected (`booking.provider == "none"`),
+        in which case nothing may offer, make, move or cancel a booking."""
+        return self.booking.provider != "none"
 
     @field_validator("tenant_id")
     @classmethod

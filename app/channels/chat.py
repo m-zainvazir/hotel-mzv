@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from typing import Literal
 
@@ -35,6 +36,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.brain.runner import BrainEvent, stream_turn
+from app.brain.tool_activity import shows_tool_calls, tool_activity
+from app.brain.warmup import schedule_warmup
 from app.channels.ratelimit import enforce_chat_rate_limit, enforce_session_rate_limit
 from app.channels.security import ChatAuth, require_chat_caller
 from app.channels.widget_auth import mint_session_token, new_session_id
@@ -154,6 +157,9 @@ async def start_session(
     session_id = new_session_id()
     token = mint_session_token(tenant.tenant_id, session_id, variant=variant)
     menu = resolve_menu(tenant)
+    # A conversation is about to start: pay the cold MCP/schedule cost now,
+    # while the visitor reads the greeting, not on their first message.
+    schedule_warmup(tenant)
 
     try:
         await get_store().astart_chat_session(
@@ -175,7 +181,7 @@ async def start_session(
         expires_in=get_settings().widget_session_ttl_seconds,
         tenant=ChatSessionTenant(
             name=tenant.name,
-            greeting=tenant.chat.greeting or tenant.greeting,
+            greeting=tenant.chat.greeting or tenant.opening_line,
             accent_color=tenant.chat.accent_color,
             launcher_label=tenant.chat.launcher_label,
             quick_replies=tenant.chat.quick_replies,
@@ -268,7 +274,12 @@ async def chat(
     )
 
     return StreamingResponse(
-        _events(turn, persist_as=persist_as, user_text=request.message),
+        _events(
+            turn,
+            persist_as=persist_as,
+            user_text=request.message,
+            tools_for=await _tool_display_tenant(tenant_id, widget_key, tenant_config_variant),
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -294,11 +305,31 @@ async def _record_chat_message(tenant_id: str, session_id: str, role: str, conte
         )
 
 
+async def _tool_display_tenant(
+    tenant_id: str | None, widget_key: str | None, variant: str
+) -> TenantConfig | None:
+    """The config whose `ui.show_tool_calls` governs this turn, or None to show
+    nothing. Draft-aware, so toggling it in a "Preview draft" tab works before
+    deploying. Any failure means "don't show" — a display aid must never cost
+    a turn."""
+    try:
+        tenant = get_tenant_config(resolve_tenant_id(tenant_id=tenant_id, widget_key=widget_key))
+        if variant == "draft":
+            from app.tenancy.admin import get_draft
+
+            draft, _ = await get_draft(tenant.tenant_id)
+            tenant = draft or tenant
+    except Exception:  # noqa: BLE001
+        return None
+    return tenant if shows_tool_calls(tenant, "chat") else None
+
+
 async def _events(
     turn: AsyncIterator[BrainEvent],
     *,
     persist_as: tuple[str, str] | None = None,
     user_text: str | None = None,
+    tools_for: TenantConfig | None = None,
 ) -> AsyncIterator[str]:
     """Re-encode the brain's events as SSE, with a heartbeat while it thinks.
 
@@ -325,6 +356,7 @@ async def _events(
     #: browser turn had been sent a `cards` frame at all. Cheap (one line,
     #: no payloads, no PII) and it settles that question immediately.
     sent: list[str] = []
+    tool_starts: dict[str, list[float]] = {}
 
     if persist_as is not None and user_text:
         writes.append(asyncio.create_task(_record_chat_message(*persist_as, "user", user_text)))
@@ -354,6 +386,16 @@ async def _events(
                 writes.append(
                     asyncio.create_task(_record_chat_message(*persist_as, "assistant", event.text))
                 )
+
+            if tools_for is not None:
+                activity = tool_activity(
+                    event, tools_for, started_at=tool_starts, now=time.monotonic()
+                )
+                if activity is not None:
+                    sent.append("tool")
+                    payload = {"type": "tool", "text": "", "data": activity}
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    continue
 
             if event.type not in _PUBLIC_EVENT_TYPES:
                 # tool_start/tool_result carry raw tool args/output — the

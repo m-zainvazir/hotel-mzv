@@ -166,6 +166,8 @@ async def test_model_is_bound_to_the_native_tool_tier(scripted, hotel):
     assert set(model.bound_tool_names) == {
         "check_availability",
         "book_job",
+        "cancel_booking",
+        "reschedule_booking",
         "send_confirmation",
         "escalate",
         "is_emergency",
@@ -174,18 +176,28 @@ async def test_model_is_bound_to_the_native_tool_tier(scripted, hotel):
     }
 
 
-async def test_voice_is_bound_to_the_fixed_five_and_nothing_else(scripted, hotel):
-    """The mirror: neither presentation tool exists down a phone line."""
+async def test_voice_binds_no_presentation_tools(scripted, hotel):
+    """The mirror: neither presentation tool exists down a phone line.
+
+    Was "the fixed five and nothing else" until cancel/reschedule became
+    unconditional — a caller who can book and not move it has half a
+    receptionist, on every channel. What must stay absent is anything a
+    voice caller cannot possibly use.
+    """
     model = scripted(ai("Hello."))
     await collect(text="hi", tenant_id=hotel.tenant_id, session_id="bind-voice", channel="voice")
 
-    assert set(model.bound_tool_names) == {
+    bound = set(model.bound_tool_names)
+    assert bound == {
         "check_availability",
         "book_job",
+        "cancel_booking",
+        "reschedule_booking",
         "send_confirmation",
         "escalate",
         "is_emergency",
     }
+    assert not bound & {"offer_actions", "offer_cards", "start_flow"}
 
 
 async def test_rejected_tool_call_is_retried_without_tools(scripted, hotel):

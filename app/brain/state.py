@@ -21,6 +21,12 @@ class ReceptionistState(TypedDict, total=False):
 
     emergency: bool
     emergency_reason: str | None
+    #: This turn only (reset every turn, unlike `emergency`): the latest
+    #: message matched `emergency.handoff_keywords`.
+    handoff_requested: bool
+    handoff_reason: str | None
+    #: Set by `handoff_guard` when it had to call `escalate` itself.
+    handoff_forced: dict[str, Any] | None
 
     #: Small, serialisable snapshot of the tenant profile. The full config is
     #: never stored in state — nodes read it from the cached loader instead.

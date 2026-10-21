@@ -19,7 +19,7 @@ from app.brain.prompts.system import render_system_prompt
 from app.brain.sanitize import extract_inline_tool_calls
 from app.brain.state import ReceptionistState
 from app.config import get_settings
-from app.mcp.client import load_mcp_tools
+from app.external import external_tools_for
 from app.tenancy.loader import tenant_config_from_runnable
 from app.tools.booking.schedule import business_hours_for
 from app.tools.registry import native_tools_for
@@ -42,7 +42,8 @@ async def reason(state: ReceptionistState, config: RunnableConfig) -> dict:
     channel = state.get("channel", "chat")
 
     # Tier 1 first, tier 2 appended — MCP is the long tail, never the fast path.
-    tools = native_tools_for(tenant, channel) + await load_mcp_tools(tenant)
+    native = native_tools_for(tenant, channel)
+    tools = native + await external_tools_for(tenant, taken={t.name for t in native})
 
     model = get_llm()
     if tools:
@@ -63,6 +64,11 @@ async def reason(state: ReceptionistState, config: RunnableConfig) -> dict:
                 emergency=bool(state.get("emergency")),
                 emergency_reason=state.get("emergency_reason"),
                 business_hours=business_hours,
+                handoff=bool(state.get("handoff_requested")),
+                handoff_reason=state.get("handoff_reason"),
+                # Phase 9.5 — presentation only; see stream_turn's docstring.
+                surface=str((config.get("configurable") or {}).get("surface") or "widget"),
+                caller_number=(config.get("configurable") or {}).get("caller_number"),
             )
         ),
         *_recent(state.get("messages", [])),

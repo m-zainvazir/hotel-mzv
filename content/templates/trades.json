@@ -7,16 +7,8 @@
   "phone_numbers": [],
   "widget_keys": [],
   "greeting": "Thanks for calling — what's going on?",
-  "persona": "Calm, no-nonsense, gets to the point fast. Reassures people dealing with a problem right now.",
-  "hours": {
-    "monday": { "open": "07:00:00", "close": "16:00:00" },
-    "tuesday": { "open": "07:00:00", "close": "16:00:00" },
-    "wednesday": { "open": "07:00:00", "close": "16:00:00" },
-    "thursday": { "open": "07:00:00", "close": "16:00:00" },
-    "friday": { "open": "07:00:00", "close": "15:00:00" },
-    "saturday": null,
-    "sunday": null
-  },
+  "persona": "",
+  "hours": {},
   "services": [
     {
       "slug": "diagnostic-visit",
@@ -25,7 +17,12 @@
       "duration_minutes": 60,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["come take a look", "inspection", "diagnose", "assessment"],
+      "aliases": [
+        "come take a look",
+        "inspection",
+        "diagnose",
+        "assessment"
+      ],
       "event_type_id": null
     },
     {
@@ -35,7 +32,11 @@
       "duration_minutes": 120,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["fix it", "repair", "service call"],
+      "aliases": [
+        "fix it",
+        "repair",
+        "service call"
+      ],
       "event_type_id": null
     },
     {
@@ -45,7 +46,12 @@
       "duration_minutes": 30,
       "price_usd": null,
       "emergency": true,
-      "aliases": ["urgent", "emergency", "right now", "asap"],
+      "aliases": [
+        "urgent",
+        "emergency",
+        "right now",
+        "asap"
+      ],
       "event_type_id": null
     }
   ],
@@ -68,7 +74,7 @@
     "allow_warm_transfer": true
   },
   "booking": {
-    "provider": "stub",
+    "provider": "none",
     "calendar_id": null,
     "event_type_id": null,
     "booking_field_map": {},

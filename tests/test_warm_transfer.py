@@ -180,9 +180,16 @@ def test_chat_acknowledgement_never_promises_a_transfer():
         assert "transferring" not in line.lower()
 
 
-def test_voice_acknowledgement_can_promise_a_transfer():
+def test_voice_acknowledgement_never_promises_a_transfer_it_cannot_know_about():
+    """The filler is chosen with no tenant in hand, so it can't know whether
+    THIS bot can warm-transfer — and both real bots can't
+    (`allow_warm_transfer: false`). "Putting you through now" used to be the
+    voice line, and was a lie on every real voice escalation; the `escalate`
+    tool result is what tells the model whether a transfer will happen."""
     from app.brain.acknowledge import seed
 
     seed(1)
-    lines = {acknowledgement_for("escalate", "voice") for _ in range(20)}
-    assert any("putting you through" in line.lower() for line in lines)
+    for _ in range(20):
+        line = acknowledgement_for("escalate", "voice").lower()
+        assert "putting you through" not in line
+        assert "transferring" not in line

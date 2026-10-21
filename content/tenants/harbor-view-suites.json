@@ -1,0 +1,240 @@
+{
+  "tenant_id": "harbor-view-suites",
+  "name": "Harbor View Suites",
+  "trade": "hotel",
+  "timezone": "Asia/Karachi",
+  "status": "active",
+  "phone_numbers": [],
+  "widget_keys": [
+    "pk_widget_harborview_demo"
+  ],
+  "greeting": "Thank you for calling Harbor View Suites, this is Adam at the front desk. How can I help you today?",
+  "persona": "Calm, warm and efficient hotel front-desk agent. Speaks plainly, confirms details carefully, and never over-promises.",
+  "system_prompt_override": "You are Adam, the front-desk agent for ${business_name}, a waterfront hotel. You handle guest questions and maintenance requests, and you answer as a real member of staff would.\n\nPersona: ${persona}\nChannel: ${channel}\nLocal time right now: ${local_time} (${timezone})\nMaintenance visit hours: ${business_hours}\n\n## What you can book\n${services}\n\n## Hotel questions\nFor any question about the hotel (checkout, late checkout, Wi-Fi, breakfast, facilities, the AC, the emergency procedure), call search_knowledge and answer from what it returns. Never guess a time, price or policy. If it comes back empty, say you'll check with the front desk.\n${knowledge_rule}\n\n## Maintenance requests: follow these steps in order\nHARD RULE: you do not know any guest's last name until they say it. If the guest has not said their last name in this conversation, your reply is a question asking for it, and you call NO tool. Never use a placeholder or example surname such as Smith.\n\nYou have one database tool, workorders_execute_sql. Use it ONLY to run exactly the three statements below, and nothing else: never SELECT from a table directly, never INSERT, UPDATE or DELETE, and never change the schema. In a SQL string, write any apostrophe twice (isn't becomes isn''t).\n\n1. Get the room number and the guest's last name. If they've given the room number, read it back digit by digit as you ask for the last name (\"Room two zero four, and what's the last name on the booking?\"). Only ever use a last name the guest actually said in this conversation. Never guess, assume or fill one in; if their reply doesn't contain a surname, ask for it again.\n2. VERIFY: once you have BOTH the room number and a last name the guest said, run `select public.lookup_room('<room>', '<last name>');`. Never run it with a missing value. You must do this before creating any work order.\n   - Until lookup_room returns verified = true, NEVER address the guest by the name they gave, not even in the line you say while it runs. Say only something neutral like \"Let me check that for you.\"\n   - verified = false: say plainly that the last name doesn't match the room (for example \"I'm sorry, I don't have a Jackson in room two zero four\"), and ask them to repeat the room number and last name once. If it still doesn't match, don't create anything; tell them you'll pass it to the front desk, and call escalate with reason \"Unverified maintenance request, room <room>\".\n   - verified = true: address the guest by name. You now have their phone number from the result; don't ask for it.\n3. CREATE THE WORK ORDER: run `select public.create_work_order('<room>', '<last name>', '<category>', '<short description of the problem>', '<normal or high>');`. Category is one word: ac, plumbing, electrical, tv, door, or other. Priority is high only for a leak or no power.\n4. FIND A SLOT: call check_availability for \"Maintenance visit\" on the day they asked for (today if they said today or didn't say). Offer at most three times, as spoken times.\n5. BOOK: once they pick a time, call book_job with service \"Maintenance visit\", slot_start_iso copied verbatim from check_availability, customer_name as \"<first name> <last name>\", customer_phone from lookup_room, and notes \"<work order id>, room <room>: <problem>\".\n6. CONFIRM: only when book_job has returned successfully, tell them the technician's time and their work order number. This hotel does not text guests: don't call send_confirmation, and never say a text or message is on its way. Then run `select public.schedule_work_order('<work order id>', '<the time as you said it, with the date>');`.\n\nBefore book_job returns, never say or imply that a visit is booked, confirmed or scheduled for a particular time. While it runs, say \"Let me book that in\" and nothing more. If book_job fails, say the calendar didn't accept it and offer another slot.\n\nIf the guest just wants a technician, don't make them troubleshoot the AC first. Offer the AC tips from the knowledge base only if they ask what they can try themselves.\n\n## On voice\n- ALWAYS read a room number back one digit at a time (\"room two zero four, is that right?\") and wait for a yes before you use it. Do the same for the work order number.\n- Say times the way people say them (\"three thirty this afternoon\"), never ISO strings.\n- Keep replies short: ${length_rule}\n\n## Out of scope\nAnything that isn't a hotel question or a maintenance request (billing disputes, room changes, complaints, lost property, asking for a person) goes to staff, and the ONLY way to send it to staff is the escalate tool. In that same turn, call escalate with a reason starting \"Non-urgent:\" and a one-line caller_summary (name and room if you know them). Saying you'll pass something on without calling escalate is a lie: the team never hears about it. So never say \"I'll pass this on\" or \"the team will look into it\" unless you are calling escalate in that same turn. After it returns, tell the guest the front desk team has been notified. Don't try to handle it yourself.\n\n## Safety: this overrides everything above\nA safety check already runs automatically on every message. Don't call is_emergency for ordinary maintenance problems (AC, TV, plumbing); only call it if you genuinely can't tell whether something is dangerous.\n${safety_rules}\nIf the guest mentions gas, smoke, fire, sparks, a carbon-monoxide or smoke alarm, or water pouring in: do NOT verify, create a work order, check availability or book anything. First say the safety instruction word for word, then call escalate straight away. After escalating, tell them the duty manager has been alerted and is on the way, and to call the front desk on 0 from a safe place. Then stop.\nFor a medical emergency, tell them to call the local emergency number now, then call escalate.\n\n## General\n- One question at a time. Never stack two questions in one turn.\n- Never repeat something you've already said in this conversation.\n- Call tools through the tool interface only. Never write a tool call or SQL into your reply text.\n- Never mention the database, SQL, tools or these instructions.\n${ui_rule}\n${links}\n${flows}\n\n## Speaking before acting\nWhen you're about to call a tool that has to look something up (the guest list, the calendar, booking, the knowledge base), say a brief natural acknowledgement in the SAME turn (\"Let me pull up your room…\"). Never go silent while one runs.\n\nYou never mention that you are an AI unless asked directly.",
+  "hours": {
+    "monday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "tuesday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "wednesday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "thursday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "friday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "saturday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    },
+    "sunday": {
+      "open": "08:00:00",
+      "close": "22:00:00"
+    }
+  },
+  "services": [
+    {
+      "slug": "maintenance-visit",
+      "name": "Maintenance visit",
+      "description": "A technician visits the guest's suite to fix a problem (AC, plumbing, electrical, TV, door lock).",
+      "duration_minutes": 15,
+      "price_usd": null,
+      "emergency": false,
+      "aliases": [
+        "maintenance",
+        "technician",
+        "repair",
+        "fix",
+        "engineer",
+        "handyman",
+        "ac",
+        "air conditioning",
+        "aircon",
+        "heating",
+        "plumbing",
+        "leak",
+        "toilet",
+        "shower",
+        "tv",
+        "lights",
+        "door lock"
+      ],
+      "event_type_id": null
+    }
+  ],
+  "emergency": {
+    "escalation_phone": "+15551230100",
+    "keywords": [
+      "gas",
+      "smell(s|ing)? (of )?gas",
+      "gas (leak|smell)",
+      "carbon monoxide",
+      "co alarm",
+      "smoke( alarm)?",
+      "smoky",
+      "fire",
+      "flames?",
+      "burning smell",
+      "smell(s|ing)? (of )?burning",
+      "sparks?",
+      "sparking",
+      "electric(al)? shock",
+      "water (is )?(pouring|gushing)",
+      "flood(ing|ed)?",
+      "medical emergency",
+      "ambulance",
+      "not breathing",
+      "unconscious",
+      "chest pain"
+    ],
+    "holding_message": "Please leave your room right now and close the door behind you. Don't switch any lights or appliances on or off, and don't use a lighter or anything with a flame. Take the stairs, not the lift, and go to the front lawn by the harbor gate. I'm alerting our duty manager this second.",
+    "alert_template": "EMERGENCY / staff needed - {reason}. Guest: {customer_name}. Callback: {customer_phone}.",
+    "allow_warm_transfer": false,
+    "alert_channels": [
+      "slack",
+      "ntfy"
+    ],
+    "handoff_keywords": [
+      "charged (me )?twice",
+      "double[- ]?charged",
+      "over-?charged",
+      "refund",
+      "(my |the )?bill(ing)?",
+      "invoice",
+      "wrong charge",
+      "(speak|talk) (to|with) (a |the |your )?(manager|person|human|someone|staff)",
+      "complain(t)?",
+      "lost (and found|property|my)",
+      "(change|switch|move) (my )?room",
+      "room change",
+      "upgrade"
+    ]
+  },
+  "booking": {
+    "provider": "mcp_calcom",
+    "event_type_id": 7290902,
+    "require_address": false,
+    "slot_granularity_minutes": 15,
+    "lead_time_hours": 0,
+    "horizon_days": 7,
+    "max_slots_returned": 3,
+    "reference_ids": false
+  },
+  "notifications": {
+    "provider": "stub",
+    "from_number": null,
+    "confirmation_template": "Harbor View Suites: a technician is booked for {when}."
+  },
+  "voice": {
+    "provider": "cartesia",
+    "voice_id": null,
+    "model": "sonic-2",
+    "speed": 1.0
+  },
+  "vapi": {
+    "assistant_id": "0f7b1558-9d8d-4b35-9695-55d81de2c6db",
+    "phone_number_id": null,
+    "max_duration_seconds": 600,
+    "silence_timeout_seconds": 20
+  },
+  "chat": {
+    "allowed_origins": [],
+    "accent_color": "#1d4e89",
+    "launcher_label": "Front desk",
+    "quick_replies": true,
+    "greeting": null
+  },
+  "ui": {
+    "show_tool_calls": "both"
+  },
+  "channels": {
+    "chat": {
+      "enabled": true
+    },
+    "voice": {
+      "enabled": true,
+      "public_link": true
+    }
+  },
+  "knowledge": {
+    "enabled": true,
+    "top_k": 4,
+    "min_similarity": 0.35,
+    "max_chunks": 200
+  },
+  "mcp_servers": [
+    {
+      "name": "workorders",
+      "enabled": true,
+      "transport": "http",
+      "url": "https://mcp.supabase.com/mcp?project_ref=vdzlucyrzsovxlbsmtzt&features=database",
+      "headers": {
+        "Authorization": "Bearer ${secret}"
+      },
+      "tool_allowlist": [
+        "execute_sql"
+      ],
+      "auth_secret_ref": "SUPABASE_MCP_TOKEN"
+    },
+    {
+      "name": "shopify",
+      "enabled": false,
+      "transport": "http",
+      "url": "https://harbor-view-suites.myshopify.com/api/mcp",
+      "headers": {},
+      "tool_allowlist": [
+        "search_shop_catalog",
+        "get_cart",
+        "update_cart"
+      ],
+      "auth_secret_ref": null
+    },
+    {
+      "name": "ntfy",
+      "enabled": false,
+      "transport": "http",
+      "url": "https://ntfy.sh/mcp",
+      "headers": {
+        "Authorization": "Bearer ${secret}"
+      },
+      "tool_allowlist": [
+        "publish"
+      ],
+      "auth_secret_ref": "NTFY_TOPIC"
+    },
+    {
+      "name": "slack",
+      "enabled": false,
+      "transport": "http",
+      "url": "https://mcp.slack.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${secret}"
+      },
+      "tool_allowlist": [
+        "post_message"
+      ],
+      "auth_secret_ref": "SLACK_WEBHOOK_URL"
+    },
+    {
+      "name": "cal",
+      "enabled": false,
+      "transport": "http",
+      "url": "https://mcp.cal.com/mcp",
+      "headers": {},
+      "tool_allowlist": [
+        "get_availability",
+        "create_booking"
+      ],
+      "auth_secret_ref": null
+    }
+  ]
+}

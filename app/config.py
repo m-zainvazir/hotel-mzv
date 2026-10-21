@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +62,11 @@ class Settings(BaseSettings):
     # --- Google Gemini (much higher free-tier limits than Groq) ------------
     google_api_key: str | None = None
     google_model: str = "gemini-2.5-flash-lite"
+    #: How long a Gemini 3.x model reasons before its first token. Unset, the
+    #: model picks its own default — which can be a multi-second wait spent
+    #: before the reply can even start (measured: see app/brain/llm.py).
+    #: Ignored by 2.x models, which use a token budget instead.
+    google_thinking_level: Literal["minimal", "low", "medium", "high"] | None = None
     #: The chat model itself goes through `langchain-google-genai`, which
     #: knows its own endpoint — this is only for `app/rag/embeddings.py`'s
     #: raw httpx call (Phase 9 Part C), matching this project's "raw httpx,
@@ -176,6 +182,17 @@ class Settings(BaseSettings):
     #: budget, the same correctness-and-latency argument
     #: `mcp_tool_cache_ttl_seconds` makes for the tenant long-tail tool list.
     calcom_mcp_session_cache_ttl_seconds: float = 300.0
+    #: Every N seconds, refresh every active bot's per-turn caches (MCP tool
+    #: list, Cal.com session, opening hours) ahead of their TTL, so no
+    #: customer turn — on any channel — lands on a cold one
+    #: (app/brain/warmup.py::keep_warm_loop). Must stay under half the
+    #: shortest cache TTL above, with room to spare (120s against 300s).
+    #: 0 disables.
+    keep_warm_interval_seconds: float = 120.0
+    #: How many bots keep-warm refreshes at once. One at a time made a round
+    #: as long as every bot's warm-up added together; unbounded would hit
+    #: every MCP server and Cal.com at once on the event loop turns share.
+    keep_warm_concurrency: int = Field(default=4, ge=1)
 
     # --- telephony: Twilio (Phase 3) ----------------------------------------
     twilio_account_sid: str | None = None
@@ -185,8 +202,78 @@ class Settings(BaseSettings):
     #: Preferred over `twilio_from_number` when set — the routing Twilio wants
     #: for A2P-registered traffic.
     twilio_messaging_service_sid: str | None = None
-    twilio_whatsapp_from: str | None = None
     twilio_timeout_seconds: float = 8.0
+
+    # --- WhatsApp: Meta Cloud API (Phase 9.5) -------------------------------
+    #: Direct to Meta, no BSP and no Twilio (plans/phase9.5-whatsapp-
+    #: deployment.md). Off by default: the webhook routes 404 until this is
+    #: on, like ADMIN_ENABLED. Which bots answer, and on which number, is
+    #: per-bot config (`TenantConfig.whatsapp`), not here.
+    whatsapp_enabled: bool = False
+    #: One Meta app serves every bot, so these are app-wide, not per bot.
+    #: The app secret verifies every webhook's X-Hub-Signature-256 and is the
+    #: client_secret in Option B's Embedded Signup code exchange.
+    whatsapp_app_id: str | None = None
+    whatsapp_app_secret: str | None = None
+    #: The string Meta echoes back on the GET verification handshake —
+    #: chosen by us, entered in the App Dashboard.
+    whatsapp_verify_token: str | None = None
+    #: Option A's shared credential: an admin system user in OUR business
+    #: portfolio reaches every number registered there. A bot can still
+    #: override it with its own Vault `whatsapp_access_token`. NEVER used for
+    #: an Option B ("client"-hosted) bot (app/channels/whatsapp_tokens.py).
+    whatsapp_system_user_token: str | None = None
+    whatsapp_graph_api_base: str = "https://graph.facebook.com"
+    #: Pinned, not "latest": a Graph version change is an API change.
+    whatsapp_graph_version: str = "v26.0"
+    whatsapp_timeout_seconds: float = 10.0
+    #: How long shutdown waits for in-flight WhatsApp turns to send their
+    #: reply. Meta got its 200 the moment the message arrived and will never
+    #: retry it, so an undrained turn is a lost reply. Keep it below the
+    #: host's own SIGTERM grace period.
+    whatsapp_shutdown_drain_seconds: float = 20.0
+    #: Option B gate: true only once Meta has approved this app as a Tech
+    #: Provider. Until then the panel hides "Move to the client's account".
+    whatsapp_tech_provider: bool = False
+    #: Facebook Login for Business configuration for Embedded Signup v4
+    #: (v2/v3 are deprecated from 15 Oct 2026).
+    whatsapp_embedded_signup_config_id: str | None = None
+    #: DEV ONLY (production preflight refuses it): write every verified
+    #: webhook body, raw, to this directory, for building test fixtures from
+    #: what Meta really sends (plan Step 0.3). Raw means customer PII — keep
+    #: it on the dev box, gitignored, and redact before committing anything.
+    whatsapp_capture_dir: Path | None = None
+
+    @field_validator("whatsapp_capture_dir", "google_thinking_level", mode="before")
+    @classmethod
+    def _empty_capture_dir_is_off(cls, value: object) -> object:
+        # An empty `WHATSAPP_CAPTURE_DIR=` line (the shape .env.example ships)
+        # would otherwise parse as Path(".") and silently write raw customer
+        # payloads into the working directory. An empty
+        # `GOOGLE_THINKING_LEVEL=` would fail the Literal and crash the boot.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    # --- public legal pages (/privacy, /data-deletion) ----------------------
+    #: Meta will not publish an app — and an unpublished app receives no real
+    #: WhatsApp messages — without a privacy policy URL and data-deletion
+    #: instructions. The page text lives in content/legal/*.html (editable,
+    #: hot-reloaded); these fill its ${placeholders}.
+    legal_operator_name: str = "MZV AI Receptionist"
+    #: Where a person sends a privacy or deletion request. Unset renders a
+    #: visible "contact address not configured" note rather than an invented
+    #: one — a privacy page must never point at an inbox nobody reads.
+    legal_contact_email: str | None = None
+
+    # --- escalation alerts: Slack / ntfy ------------------------------------
+    #: Shared fallbacks only — a tenant's own Vault `SLACK_WEBHOOK_URL` /
+    #: `NTFY_TOPIC` wins (app/tools/messaging/alerts.py). Used only by tenants
+    #: that list the channel in `emergency.alert_channels`.
+    slack_webhook_url: str | None = None
+    ntfy_topic: str | None = None
+    ntfy_base_url: str = "https://ntfy.sh"
+    alert_timeout_seconds: float = 5.0
 
     # --- database: Supabase (Phase 4) ---------------------------------------
     #: PostgREST base URL, e.g. https://<ref>.supabase.co. Unset means the

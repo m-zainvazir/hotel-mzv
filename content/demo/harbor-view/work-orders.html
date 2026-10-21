@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harbor View Work Orders</title>
+<!--
+  Live view of the demo Supabase project's work_orders table, for the demo call.
+  Open it straight from disk — no server needed:
+
+    work-orders.html#url=https://<ref>.supabase.co&key=<publishable-or-anon-key>
+
+  The key sits in the URL fragment (never sent anywhere but Supabase) and is
+  remembered in localStorage, so this public repo never holds it. The anon key
+  can only SELECT work_orders — see schema.sql.
+-->
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --ink:#15202b; --muted:#5b6770; --line:#e3e7eb;
+          --accent:#0f766e; --new:#fff4c2; --high:#b42318; --ok:#067647; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1418; --panel:#161d22; --ink:#e6edf2; --muted:#93a1ab; --line:#26313a;
+            --accent:#2dd4bf; --new:#3a3312; --high:#f97066; --ok:#47cd89; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding:20px 16px 8px; max-width:1100px; margin:auto; display:flex;
+           align-items:baseline; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:22px; margin:0; }
+  .status { color:var(--muted); font-size:13px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%;
+         background:var(--ok); margin-right:6px; }
+  main { max-width:1100px; margin:auto; padding:8px 16px 32px; }
+  .wrap { overflow-x:auto; background:var(--panel); border:1px solid var(--line); border-radius:10px; }
+  table { width:100%; border-collapse:collapse; min-width:720px; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+  tr:last-child td { border-bottom:0; }
+  tr.fresh td { background:var(--new); transition:background 4s; }
+  .id { font-weight:600; font-variant-numeric:tabular-nums; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px;
+          border:1px solid var(--line); }
+  .pill.scheduled { color:var(--ok); border-color:currentColor; }
+  .pill.high { color:var(--high); border-color:currentColor; }
+  .empty, .setup { padding:28px; color:var(--muted); text-align:center; }
+  form { display:grid; gap:8px; max-width:520px; margin:12px auto 0; text-align:left; }
+  input { padding:8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); }
+  button { padding:8px 12px; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Harbor View Suites — Work Orders</h1>
+  <span class="status" id="status">connecting…</span>
+</header>
+<main>
+  <div class="wrap" id="view"></div>
+</main>
+<script>
+(() => {
+  const STORE = "hv-work-orders";
+  const params = new URLSearchParams(location.hash.slice(1));
+  let cfg = { url: params.get("url"), key: params.get("key") };
+  try {
+    if (cfg.url && cfg.key) localStorage.setItem(STORE, JSON.stringify(cfg));
+    else cfg = JSON.parse(localStorage.getItem(STORE) || "{}");
+  } catch (_) { /* storage blocked — the fragment still works */ }
+  if (location.hash) history.replaceState(null, "", location.pathname);
+
+  const view = document.getElementById("view");
+  const status = document.getElementById("status");
+  const seen = new Set();
+  let first = true;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  if (!cfg.url || !cfg.key) {
+    view.innerHTML = `<div class="setup">Enter the demo Supabase project's URL and publishable (anon) key.
+      <form id="f"><input name="url" placeholder="https://xxxx.supabase.co" required>
+      <input name="key" placeholder="publishable / anon key" required><button>Connect</button></form></div>`;
+    document.getElementById("f").onsubmit = (e) => {
+      e.preventDefault();
+      const d = new FormData(e.target);
+      location.hash = `url=${encodeURIComponent(d.get("url").trim())}&key=${encodeURIComponent(d.get("key").trim())}`;
+      location.reload();
+    };
+    status.textContent = "not configured";
+    return;
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch(`${cfg.url.replace(/\/$/, "")}/rest/v1/work_orders?select=*&order=created_at.desc`,
+        { headers: { apikey: cfg.key, Authorization: `Bearer ${cfg.key}` } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      render(await r.json());
+      status.innerHTML = `<span class="dot"></span>live · updated ${new Date().toLocaleTimeString()}`;
+    } catch (err) {
+      status.textContent = `error: ${err.message} — retrying`;
+    }
+  }
+
+  function render(rows) {
+    if (!rows.length) {
+      view.innerHTML = `<div class="empty">No work orders yet. They appear here the moment the agent creates one.</div>`;
+      return;
+    }
+    const body = rows.map((w) => {
+      const key = `${w.id}:${w.status}`;
+      const fresh = !first && !seen.has(key);
+      seen.add(key);
+      return `<tr class="${fresh ? "fresh" : ""}">
+        <td class="id">${esc(w.id)}</td><td>${esc(w.room)}</td><td>${esc(w.guest_last_name)}</td>
+        <td>${esc(w.category)}</td><td>${esc(w.issue)}</td>
+        <td><span class="pill ${esc(w.priority)}">${esc(w.priority)}</span></td>
+        <td><span class="pill ${esc(w.status)}">${esc(w.status)}</span></td>
+        <td>${esc(w.scheduled_for || "—")}</td>
+        <td>${esc(new Date(w.created_at).toLocaleTimeString())}</td></tr>`;
+    }).join("");
+    first = false;
+    view.innerHTML = `<table><thead><tr><th>ID</th><th>Room</th><th>Guest</th><th>Category</th>
+      <th>Issue</th><th>Priority</th><th>Status</th><th>Technician slot</th><th>Created</th></tr></thead>
+      <tbody>${body}</tbody></table>`;
+  }
+
+  poll();
+  setInterval(poll, 2000);
+})();
+</script>
+</body>
+</html>

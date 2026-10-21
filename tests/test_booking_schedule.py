@@ -18,6 +18,7 @@ from app.tools.booking.calcom import CalcomBookingProvider
 from app.tools.booking.schedule import (
     availability_schedule_for,
     business_hours_for,
+    clear_schedule_cache,
 )
 from app.tools.booking.stub import StubBookingProvider
 from app.tools.providers import set_booking_provider
@@ -452,3 +453,109 @@ class TestFrozenHoursLine:
         prompt = render_system_prompt(tenant, channel="chat", business_hours=r"Mon 09:00\g<1>")
 
         assert r"Business hours: Mon 09:00\g<1>" in prompt
+
+
+class TestCalcomPrefersTheEventTypesSchedule:
+    """REST mirror of the MCP provider's rule: with several schedules on one
+    account, the event type's `scheduleId` decides which hours are quoted."""
+
+    _TWO = {
+        "data": [
+            {
+                "id": 1,
+                "name": "Front desk",
+                "timeZone": "UTC",
+                "isDefault": True,
+                "availability": [{"days": ["Monday"], "startTime": "07:00", "endTime": "22:00"}],
+            },
+            {
+                "id": 77,
+                "name": "Maintenance",
+                "timeZone": "UTC",
+                "isDefault": False,
+                "availability": [{"days": ["Monday"], "startTime": "08:00", "endTime": "22:00"}],
+            },
+        ]
+    }
+
+    def _provider(self, event_type_status=200):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/event-types/" in request.url.path:
+                return httpx.Response(event_type_status, json={"data": {"scheduleId": 77}})
+            return httpx.Response(200, json=self._TWO)
+
+        client, captured = mock_http(handler)
+        return CalcomBookingProvider(client=client), captured
+
+    async def test_the_event_types_schedule_wins(self, hotel):
+        provider, captured = self._provider()
+        schedule = await provider.availability_schedule(hotel)
+
+        assert schedule.name == "Maintenance"
+        assert captured[1].url.path.endswith(f"/event-types/{hotel.booking.event_type_id}")
+        assert captured[1].headers["cal-api-version"] == "2024-06-14"
+
+    async def test_a_failed_event_type_read_quotes_the_default(self, hotel):
+        provider, _ = self._provider(event_type_status=500)
+        schedule = await provider.availability_schedule(hotel)
+        assert schedule.name == "Front desk"
+
+    async def test_a_single_schedule_costs_no_extra_request(self, hotel):
+        provider, captured = _calcom_provider()
+        await provider.availability_schedule(hotel)
+        assert len(captured) == 1
+
+
+class TestStaleWhileRevalidate:
+    """An expired schedule for the SAME config is served at once and refreshed
+    in the background — measured live, a cold Cal.com MCP schedule read is
+    ~6.6s of silence before the model's first token."""
+
+    class _Counting:
+        def __init__(self, hours):
+            self.calls = 0
+            self.hours = hours
+
+        async def availability_schedule(self, tenant):
+            self.calls += 1
+            return AvailabilitySchedule(
+                windows=[ScheduleWindow(days=["Monday"], start=self.hours, end="22:00")],
+                timezone=tenant.timezone,
+                name=self.hours,
+                source="calcom",
+            )
+
+    async def test_an_expired_entry_is_served_then_refreshed(self, hotel, monkeypatch):
+        import asyncio
+
+        from app.tools.booking import schedule as schedule_module
+
+        provider = self._Counting("07:00")
+        monkeypatch.setattr(schedule_module, "get_booking_provider", lambda _t: provider)
+        monkeypatch.setenv("BOOKING_SCHEDULE_CACHE_SECONDS", "0")
+        from app.config import reset_settings_cache
+
+        reset_settings_cache()
+        clear_schedule_cache()
+
+        first = await availability_schedule_for(hotel)
+        provider.hours = "08:00"
+        second = await availability_schedule_for(hotel)  # expired: stale, no wait
+        assert (first.name, second.name) == ("07:00", "07:00")
+
+        await asyncio.sleep(0)  # let the background refresh run
+        await asyncio.sleep(0)
+        assert provider.calls == 2
+        assert (await availability_schedule_for(hotel)).name == "08:00"
+
+    async def test_a_config_change_still_refetches_synchronously(self, hotel, monkeypatch):
+        from app.tools.booking import schedule as schedule_module
+
+        provider = self._Counting("07:00")
+        monkeypatch.setattr(schedule_module, "get_booking_provider", lambda _t: provider)
+        clear_schedule_cache()
+
+        await availability_schedule_for(hotel)
+        moved = hotel.model_copy(update={"timezone": "Europe/London"})
+        provider.hours = "09:00"
+        assert (await availability_schedule_for(moved)).name == "09:00"

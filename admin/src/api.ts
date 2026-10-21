@@ -186,13 +186,22 @@ export interface TenantDetail {
    *  Relative (`/bot/<key>`) when PUBLIC_BASE_URL isn't set; null when the
    *  tenant has no widget key. Use `absoluteShareUrl()` to render it. */
   share_url: string | null;
+  /** The voice twin, `/bot/<key>/voice` — null when it wouldn't serve,
+   *  with `voice_share_note` saying why (off by default: it's billed). */
+  voice_share_url: string | null;
+  voice_share_note: string | null;
 }
 
 /** `share_url` resolved against this origin when the server returned a
  *  relative path (a dev box with no PUBLIC_BASE_URL). */
 export function absoluteShareUrl(shareUrl: string | null | undefined): string | null {
   if (!shareUrl) return null;
-  return shareUrl.startsWith("http") ? shareUrl : `${window.location.origin}${shareUrl}`;
+  // Always against the origin this panel is open on, never PUBLIC_BASE_URL's
+  // host: a dev box running locally (whose .env points PUBLIC_BASE_URL at
+  // production) must hand out links to itself, and in production the two
+  // are the same origin anyway.
+  const path = shareUrl.startsWith("http") ? new URL(shareUrl).pathname : shareUrl;
+  return `${window.location.origin}${path}`;
 }
 
 export function getTenantConfig(tenantId: string): Promise<TenantDetail> {
@@ -232,6 +241,50 @@ export interface CalcomStatus {
   timezone: string | null;
   /** null when unknown (not connected, or the schedule states no timezone). */
   timezone_matches: boolean | null;
+}
+
+/** Phase 9.6 — `GET /tenants/{id}/connections`
+ *  (app/tenancy/connections.py::list_connections). Computed server-side from
+ *  the draft config; `secrets` reports presence only — no route ever returns
+ *  a secret value. */
+export interface ConnectionSecret {
+  name: string;
+  present: boolean;
+}
+
+export interface Connection {
+  /** "calendar" | "sms" | "alert:slack" | "alert:ntfy" | "alert:sms" |
+   *  "mcp:<name>" | "rest:<name>" | "voice" | "whatsapp" */
+  id: string;
+  kind: "calendar" | "sms" | "alert" | "mcp" | "rest" | "voice" | "whatsapp";
+  label: string;
+  via: string;
+  status: "connected" | "not_connected" | "needs_attention";
+  detail: string;
+  secrets: ConnectionSecret[];
+}
+
+export interface ConnectionsResponse {
+  connections: Connection[];
+  platform: string[];
+}
+
+export function getConnections(tenantId: string): Promise<ConnectionsResponse> {
+  return request(`/tenants/${tenantId}/connections`);
+}
+
+/** Write-only: stores the value in Vault and returns presence, never the value. */
+export function putSecret(tenantId: string, name: string, value: string): Promise<ConnectionSecret> {
+  return request(`/tenants/${tenantId}/secrets/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    body: JSON.stringify({ value }),
+  });
+}
+
+export function deleteSecret(tenantId: string, name: string): Promise<ConnectionSecret> {
+  return request(`/tenants/${tenantId}/secrets/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
 }
 
 export function getCalcomStatus(tenantId: string): Promise<CalcomStatus> {
@@ -301,12 +354,15 @@ export interface CreateTenantPayload {
   source_tenant_id?: string;
   tenant_id: string;
   name: string;
-  trade: string;
-  greeting: string;
+  /** Phase 9.6: optional — blank keeps the template's, or "business". */
+  trade?: string;
+  /** Phase 9.6: optional — the opening line lives on the AI Prompt tab. */
+  greeting?: string;
   escalation_phone: string;
-  /** Phase 9.4. Set → the bot books against this real Cal.com event type
-   *  (provider `mcp_calcom`) and Cal.com owns its availability. null → the
-   *  simulated calendar with a hand-edited hours grid. */
+  /** Set → the bot books against this Cal.com event type over OAuth
+   *  (`mcp_calcom`, finished with `authorize_calcom`). null → no calendar
+   *  (Phase 9.6, provider `none`); the panel always sends null and connects
+   *  a calendar afterwards under Connections, by API key. */
   calcom_event_type_id?: number | null;
   timezone?: string;
 }

@@ -678,3 +678,41 @@ async def test_speech_during_the_pause_defers_the_send_immediately(hotel, monkey
     await asyncio.sleep(0.25)
 
     assert session.turn == 0, "the countdown fired while they were still talking"
+
+
+async def test_tool_calls_are_shown_but_never_spoken_when_enabled(hotel, scripted):
+    """`ui.show_tool_calls: "voice"` sends a display-only `tool` frame per
+    call. It must still never reach the synthesizer, and must carry no
+    arguments."""
+    scripted(
+        ai("", [{"name": "check_availability", "args": {"earliest_iso": "2026-10-01T09:00"}}]),
+        ai("I have a few times free."),
+    )
+    tenant = hotel.model_copy(
+        update={"ui": hotel.ui.model_copy(update={"show_tool_calls": "voice"})}
+    )
+    tts = FakeTextToSpeech()
+    session, recorder = build(tenant, tts=tts)
+    await session.start()
+
+    await session.handle(ClientMessage("text", "what's free tomorrow?"))
+    await session.join_turn()
+
+    shown = recorder.of_type("tool")
+    assert [m["phase"] for m in shown] == ["start", "done"]
+    assert shown[0]["name"] == "check_availability"
+    assert all(m["turn"] == shown[0]["turn"] for m in shown)
+    assert "2026-10-01" not in str(shown)
+    assert "check_availability" not in " ".join(tts.spoken)
+
+
+async def test_tool_calls_are_not_shown_by_default(hotel, scripted):
+    scripted(
+        ai("", [{"name": "check_availability", "args": {}}]),
+        ai("I have a few times free."),
+    )
+    session, recorder = build(hotel)
+    await session.start()
+    await session.handle(ClientMessage("text", "what's free tomorrow?"))
+    await session.join_turn()
+    assert recorder.of_type("tool") == []

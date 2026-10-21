@@ -49,6 +49,8 @@ async def stream_turn(
     history: list[AnyMessage] | None = None,
     tenant_config_variant: Literal["live", "draft"] = "live",
     postback: str | None = None,
+    surface: Literal["widget", "whatsapp"] = "widget",
+    caller_number: str | None = None,
 ) -> AsyncIterator[BrainEvent]:
     """Run one conversational turn, yielding events as they happen.
 
@@ -75,6 +77,13 @@ async def stream_turn(
     whole feature. Chat only, and it degrades to an ordinary model turn for
     anything it can't resolve, so a stale button in a tab left open across a
     deploy still gets a sensible answer.
+
+    `surface` and `caller_number` (Phase 9.5) describe WHERE a chat turn is
+    rendered and WHO is on the other end. WhatsApp is brain channel "chat" —
+    a third channel value would silently lose buttons, cards, flows and the
+    kill switch (plans/phase9.5-whatsapp-deployment.md, D1) — so `surface` is
+    read only by the prompt (formatting) and by the channel a booking is
+    *recorded* under, never by a graph node's control flow.
     """
     resolved = resolve_tenant_id(
         tenant_id=tenant_id,
@@ -113,6 +122,8 @@ async def stream_turn(
         called_number=called_number,
         widget_key=widget_key,
         tenant_config_override=tenant_config_override,
+        surface=surface,
+        caller_number=caller_number,
     )
     inputs = {
         "messages": [*(history or []), HumanMessage(content=text)],
@@ -129,6 +140,14 @@ async def stream_turn(
     #: end-of-turn auto-linkify pass below skips these so a catalog link the
     #: model correctly called a tool for never doubles up.
     offered_urls: set[str] = set()
+    #: check_availability's slot chips, held back until the turn ends: when
+    #: the model offers its own buttons for the same times, sending both put
+    #: every option on screen twice in two wordings ("1:30pm" beside "Sunday
+    #: Oct 4 at 1:30pm") — on the widget AND, merged, as a six-row WhatsApp
+    #: list (found live, 2026-10-04). Fixed here, once, for every channel.
+    pending_suggestions: BrainEvent | None = None
+    #: True once the model (or a flow) put real buttons on screen this turn.
+    offered_buttons = False
     # Guards against a model that writes its tool call into the reply text.
     safe_text = InlineToolCallFilter()
     # Guards against a model that repeats itself after a tool returns.
@@ -172,6 +191,19 @@ async def stream_turn(
                             yield BrainEvent(
                                 "tool_start", tool=name, data=dict(call.get("args") or {})
                             )
+                    elif node == "handoff_guard":
+                        forced = (update or {}).get("handoff_forced")
+                        if forced:
+                            # The guard escalated because the model didn't:
+                            # surface it exactly like a model-made call, so
+                            # tool rows and the handoff event still appear.
+                            yield BrainEvent("tool_start", tool="escalate")
+                            yield BrainEvent(
+                                "tool_result", text=forced.get("text", ""), tool="escalate"
+                            )
+                            yield BrainEvent(
+                                "handoff", tool="escalate", data=forced.get("artifact") or {}
+                            )
                     elif node == "tools":
                         spoke_since_last_tool = False
                         # Llama often re-speaks its pre-tool acknowledgement in
@@ -186,7 +218,7 @@ async def stream_turn(
                             )
                             suggestions = _suggestions_artifact(message)
                             if suggestions is not None:
-                                yield BrainEvent(
+                                pending_suggestions = BrainEvent(
                                     "suggestions",
                                     tool=getattr(message, "name", None),
                                     data=suggestions,
@@ -198,6 +230,7 @@ async def stream_turn(
                                 )
                             actions = _actions_artifact(message)
                             if actions is not None:
+                                offered_buttons = offered_buttons or bool(actions.get("actions"))
                                 offered_urls.update(
                                     a["url"]
                                     for a in actions.get("actions", [])
@@ -231,6 +264,7 @@ async def stream_turn(
                                     segment.append(say)
                                     yield BrainEvent("token", say)
                                 if flow.get("actions"):
+                                    offered_buttons = True
                                     yield BrainEvent(
                                         "actions",
                                         tool=getattr(message, "name", None),
@@ -243,6 +277,9 @@ async def stream_turn(
 
     if counter.requests > 2:
         logger.info("turn used %d llm requests (1 + tool hops + retries)", counter.requests)
+
+    if pending_suggestions is not None and not offered_buttons:
+        yield pending_suggestions
 
     full_text = "".join(spoken)
     if channel == "chat":
@@ -270,6 +307,8 @@ def thread_config(
     called_number: str | None = None,
     widget_key: str | None = None,
     tenant_config_override: TenantConfig | None = None,
+    surface: str = "widget",
+    caller_number: str | None = None,
 ) -> dict[str, Any]:
     """The RunnableConfig for one conversation.
 
@@ -291,6 +330,8 @@ def thread_config(
             "called_number": called_number,
             "widget_key": widget_key,
             "tenant_config_override": tenant_config_override,
+            "surface": surface,
+            "caller_number": caller_number,
         },
         "recursion_limit": MAX_TOOL_HOPS * 2,
     }

@@ -126,6 +126,12 @@ def token(text: str, turn: int) -> dict[str, Any]:
     return {"type": "token", "text": text, "turn": turn}
 
 
+def tool(activity: dict[str, Any], turn: int) -> dict[str, Any]:
+    """A tool-call visual (`ui.show_tool_calls`) — display only, never audio.
+    `activity` is already sanitized by app/brain/tool_activity.py."""
+    return {"type": "tool", "turn": turn, **activity}
+
+
 def metrics(turn: int, **timings: float | None) -> dict[str, Any]:
     """Per-turn latency. `first_audio_ms` is the §13 number — the one this
     whole phase exists to stop guessing at."""

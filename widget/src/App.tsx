@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 
 import { ActionButtons, type PickOptions } from "./ActionButtons";
@@ -18,10 +19,21 @@ interface HandoffInfo {
   transfer: boolean;
 }
 
+/** One tool call, as `ui.show_tool_calls` shows it — name, where it ran,
+ *  and how it went. Never arguments or results (app/brain/tool_activity.py). */
+interface ToolRow {
+  name: string;
+  via: string;
+  detail?: string | null;
+  status: "running" | "ok" | "error";
+  ms?: number | null;
+}
+
 interface Message {
   id: string;
   role: "user" | "assistant";
   text: string;
+  tools?: ToolRow[];
   suggestions?: QuickReplyItem[];
   handoff?: HandoffInfo;
   actions?: ActionItem[];
@@ -153,6 +165,35 @@ export function App({ baseUrl, widgetKey, accent, testToken, autoOpen }: AppProp
     if (event.type === "cards") {
       const items = (event.data?.cards as CardItem[]) || [];
       setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, cards: items } : m)));
+      return;
+    }
+    if (event.type === "tool") {
+      const data = (event.data || {}) as Record<string, unknown>;
+      const name = String(data.name || "");
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== assistantId) return m;
+          const tools = [...(m.tools || [])];
+          if (data.phase === "start") {
+            tools.push({
+              name,
+              via: String(data.via || ""),
+              detail: (data.detail as string | null) ?? null,
+              status: "running",
+            });
+          } else {
+            const i = tools.findIndex((t) => t.name === name && t.status === "running");
+            if (i >= 0) {
+              tools[i] = {
+                ...tools[i],
+                status: data.ok === false ? "error" : "ok",
+                ms: (data.ms as number | null) ?? null,
+              };
+            }
+          }
+          return { ...m, tools };
+        }),
+      );
       return;
     }
     if (event.type === "error") {
@@ -297,7 +338,27 @@ export function App({ baseUrl, widgetKey, accent, testToken, autoOpen }: AppProp
               const isLastAssistant = m.role === "assistant" && index === messages.length - 1;
               const showTyping = pending && isLastAssistant && !m.text;
               return (
-                <div key={m.id} class={`ai-recept-bubble ai-recept-bubble--${m.role}`}>
+                <Fragment key={m.id}>
+                {m.tools && m.tools.length > 0 && (
+                  <div class="ai-recept-tools">
+                    {m.tools.map((t, i) => (
+                      <div key={i} class={`ai-recept-tool ai-recept-tool--${t.status}`}>
+                        <span class="ai-recept-tool-icon" aria-hidden="true">
+                          {t.status === "running" ? "" : t.status === "ok" ? "✓" : "✕"}
+                        </span>
+                        <code>{t.detail || t.name}</code>
+                        <span class="ai-recept-tool-via">
+                          {t.detail ? `${t.name} · ` : ""}
+                          {t.via}
+                        </span>
+                        {t.ms != null && (
+                          <span class="ai-recept-tool-ms">{(t.ms / 1000).toFixed(1)}s</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div class={`ai-recept-bubble ai-recept-bubble--${m.role}`}>
                   {showTyping ? <span class="ai-recept-typing">●●●</span> : m.text}
                   {m.suggestions && m.suggestions.length > 0 && (
                     <QuickReplies items={m.suggestions} onPick={send} />
@@ -312,6 +373,7 @@ export function App({ baseUrl, widgetKey, accent, testToken, autoOpen }: AppProp
                     </a>
                   )}
                 </div>
+                </Fragment>
               );
             })}
 

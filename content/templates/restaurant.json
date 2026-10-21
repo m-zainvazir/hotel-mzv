@@ -7,16 +7,8 @@
   "phone_numbers": [],
   "widget_keys": [],
   "greeting": "Thanks for calling — how can I help you today?",
-  "persona": "Warm and hospitable, moves quickly during busy hours without sounding rushed.",
-  "hours": {
-    "monday": null,
-    "tuesday": { "open": "11:00:00", "close": "22:00:00" },
-    "wednesday": { "open": "11:00:00", "close": "22:00:00" },
-    "thursday": { "open": "11:00:00", "close": "22:00:00" },
-    "friday": { "open": "11:00:00", "close": "23:00:00" },
-    "saturday": { "open": "11:00:00", "close": "23:00:00" },
-    "sunday": { "open": "11:00:00", "close": "21:00:00" }
-  },
+  "persona": "",
+  "hours": {},
   "services": [
     {
       "slug": "table-reservation",
@@ -25,7 +17,13 @@
       "duration_minutes": 90,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["table", "reservation", "book a table", "dinner", "lunch"],
+      "aliases": [
+        "table",
+        "reservation",
+        "book a table",
+        "dinner",
+        "lunch"
+      ],
       "event_type_id": null
     },
     {
@@ -35,19 +33,28 @@
       "duration_minutes": 180,
       "price_usd": null,
       "emergency": false,
-      "aliases": ["private dining", "event", "party", "group booking"],
+      "aliases": [
+        "private dining",
+        "event",
+        "party",
+        "group booking"
+      ],
       "event_type_id": null
     }
   ],
   "emergency": {
     "escalation_phone": "+15550000000",
-    "keywords": ["allergic reaction", "choking", "fire"],
+    "keywords": [
+      "allergic reaction",
+      "choking",
+      "fire"
+    ],
     "holding_message": "That sounds serious — I'm getting our manager on the line right now.",
     "alert_template": "URGENT — {customer_name} ({customer_phone}): {reason}. Caller is on the line now.",
     "allow_warm_transfer": false
   },
   "booking": {
-    "provider": "stub",
+    "provider": "none",
     "calendar_id": null,
     "event_type_id": null,
     "booking_field_map": {},

@@ -30,7 +30,7 @@ import httpx
 
 from app.config import get_settings
 from app.db.models import TenantVersion
-from app.tenancy.loader import get_tenant_config, refresh_tenant_repository
+from app.tenancy.loader import get_repository, get_tenant_config, refresh_tenant_repository
 from app.tenancy.models import TenantConfig
 from app.tenancy.repository import TenantNotFoundError
 from app.tenancy.secrets import TenantSecretError, delete_tenant_secrets
@@ -77,6 +77,9 @@ _PURGE_TABLES: tuple[str, ...] = (
 #:     behalf.
 #:   * mcp_servers — a tenant-submitted server URL is an SSRF vector
 #:     (plans/phase10.md item 12) the moment it isn't operator-typed.
+#:   * whatsapp routing ids + hosting (Phase 9.5) — repointing a bot at
+#:     another business's number, or flipping it between our token and a
+#:     client's, is telephony wiring for the same reason `vapi` is.
 OPERATOR_ONLY_PATHS: frozenset[str] = frozenset(
     {
         "tenant_id",
@@ -87,6 +90,13 @@ OPERATOR_ONLY_PATHS: frozenset[str] = frozenset(
         "booking.event_type_id",
         "voice.voice_id",
         "mcp_servers",
+        "rest_tools",
+        "whatsapp.hosting",
+        "whatsapp.phone_number_id",
+        "whatsapp.messaging_account_id",
+        "whatsapp.whatsapp_account_id",
+        "whatsapp.previous_phone_number_ids",
+        "whatsapp.coexistence",
     }
 )
 
@@ -137,6 +147,43 @@ class LiveVersionDeleteError(RuntimeError):
     partial unique index (`0012_versions.sql`) would let this happen at the
     database level, but a tenant with no live version is a worse bug than
     refusing the request."""
+
+
+class WhatsAppNumberConflictError(RuntimeError):
+    """Phase 9.5 — another bot already answers on this WhatsApp
+    `phone_number_id`. Two live owners would make the number unroutable
+    (`resolve_whatsapp_number` fails closed on ambiguity), so the write is
+    refused instead. Mapped to 409 by the routes."""
+
+
+def whatsapp_number_owner(config: TenantConfig) -> str | None:
+    """The OTHER bot whose live `whatsapp.phone_number_id` equals this one's,
+    if any. Archived bots count: an archived bot still holding the number
+    would make it ambiguous, so it must be cleared (or purged) first.
+
+    A number listed only in another bot's `previous_phone_number_ids` is NOT
+    a conflict — reassigning a retired number is legitimate, and the live
+    owner wins (`app/tenancy/loader.py::resolve_whatsapp_number`).
+    """
+    number = config.whatsapp.phone_number_id
+    if number is None:
+        return None
+    repository = get_repository()
+    for tenant_id in repository.list_ids():
+        if tenant_id == config.tenant_id:
+            continue
+        if repository.get(tenant_id).whatsapp.phone_number_id == number:
+            return tenant_id
+    return None
+
+
+def _refuse_whatsapp_conflict(config: TenantConfig) -> None:
+    owner = whatsapp_number_owner(config)
+    if owner is not None:
+        raise WhatsAppNumberConflictError(
+            f"WhatsApp number {config.whatsapp.phone_number_id} already belongs to bot "
+            f"{owner!r} — clear it there first (one number, one bot)"
+        )
 
 
 def _get_path(data: dict[str, Any], path: str) -> Any:
@@ -237,6 +284,10 @@ async def save_tenant(
                     f"tenant {config.tenant_id!r} was changed by someone else since "
                     "you loaded it — reload and re-apply your edit"
                 )
+
+        # The live-write chokepoint (deploy and version switch both land
+        # here), so this is the guarantee; save_draft's check is courtesy.
+        _refuse_whatsapp_conflict(config)
 
         current_voice_id = (
             ((current or {}).get("config") or {}).get("voice", {}).get("voice_id")
@@ -347,6 +398,10 @@ async def save_draft(
                     f"tenant {config.tenant_id!r}'s draft was changed by someone else since "
                     "you loaded it — reload and re-apply your edit"
                 )
+
+        # Early feedback only — deploy re-checks in save_tenant, since a
+        # number can be claimed by another bot between draft and deploy.
+        _refuse_whatsapp_conflict(config)
 
         now = datetime.now(UTC).isoformat()
         response = await active.post(

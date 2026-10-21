@@ -1,6 +1,6 @@
 """The brain: one channel-agnostic LangGraph graph (plan §5).
 
-    START → resolve_tenant → emergency_check → reason ⇄ tools → END
+    START → resolve_tenant → emergency_check → reason ⇄ tools → handoff_guard → END
 
 Voice and chat both enter here. If you ever find yourself adding a branch that
 asks "is this Vapi?", it belongs in a channel adapter instead.
@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import tools_condition
 
 from app.brain.nodes.emergency_check import emergency_check
+from app.brain.nodes.handoff_guard import handoff_guard
 from app.brain.nodes.reason import reason
 from app.brain.nodes.resolve_tenant import resolve_tenant
 from app.brain.nodes.tools import tools as tools_node
@@ -54,15 +55,21 @@ def build_graph(checkpointer=None):
     # per-tenant tool set (native + MCP), so `tools` must build ToolNode from
     # that same set on every call. See app/brain/nodes/tools.py's docstring.
     builder.add_node("tools", tools_node)
+    # Every turn ends here: a flagged staff handoff the model skipped is
+    # escalated for it. See app/brain/nodes/handoff_guard.py.
+    builder.add_node("handoff_guard", handoff_guard)
 
     builder.add_edge(START, "resolve_tenant")
     builder.add_edge("resolve_tenant", "emergency_check")
     builder.add_edge("emergency_check", "reason")
-    builder.add_conditional_edges("reason", tools_condition, {"tools": "tools", END: END})
+    builder.add_conditional_edges(
+        "reason", tools_condition, {"tools": "tools", END: "handoff_guard"}
+    )
     # `tools → reason` unconditionally from Phase 1 until 9.2. Two exceptions
     # now, both for the same reason — the model has nothing left to say and
     # saying it anyway is worse than silence. See `_after_tools`.
-    builder.add_conditional_edges("tools", _after_tools, {"reason": "reason", END: END})
+    builder.add_conditional_edges("tools", _after_tools, {"reason": "reason", END: "handoff_guard"})
+    builder.add_edge("handoff_guard", END)
 
     return builder.compile(checkpointer=checkpointer)
 

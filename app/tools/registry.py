@@ -11,7 +11,12 @@ from langchain_core.tools import BaseTool
 
 from app.tenancy.models import TenantConfig
 from app.tools.action_tools import offer_actions
-from app.tools.booking_tools import book_job, check_availability
+from app.tools.booking_tools import (
+    book_job,
+    cancel_booking,
+    check_availability,
+    reschedule_booking,
+)
 from app.tools.card_tools import offer_cards
 from app.tools.emergency_tools import is_emergency
 from app.tools.flow_tools import start_flow
@@ -34,6 +39,12 @@ NATIVE_TOOLS: list[BaseTool] = [
 
 NATIVE_TOOLS_BY_NAME: dict[str, BaseTool] = {t.name: t for t in NATIVE_TOOLS}
 
+#: Not bound for a bot with no calendar (`booking.provider == "none"`).
+#: `send_confirmation` is here because it confirms a booking that can't exist.
+_BOOKING_TOOL_NAMES = frozenset(
+    {"check_availability", "book_job", "send_confirmation", "cancel_booking", "reschedule_booking"}
+)
+
 #: Every native tool that exists, including the conditional ones no tenant
 #: is guaranteed to have. Distinct from `NATIVE_TOOLS` above, which is
 #: deliberately frozen at the unconditional five.
@@ -49,6 +60,8 @@ NATIVE_TOOLS_BY_NAME: dict[str, BaseTool] = {t.name: t for t in NATIVE_TOOLS}
 #: the front of it — the one thing the whole feature promises won't happen.
 ALL_NATIVE_TOOLS: list[BaseTool] = [
     *NATIVE_TOOLS,
+    cancel_booking,
+    reschedule_booking,
     search_knowledge,
     offer_actions,
     start_flow,
@@ -73,7 +86,15 @@ _ALL_NATIVE_TOOL_NAMES: frozenset[str] = frozenset(t.name for t in ALL_NATIVE_TO
 #: "anything not in the fixed five" fallback, so the acknowledgement still
 #: fires before the slow part.
 SLOW_TOOLS: frozenset[str] = frozenset(
-    {"check_availability", "book_job", "send_confirmation", "escalate", "search_knowledge"}
+    {
+        "check_availability",
+        "book_job",
+        "cancel_booking",
+        "reschedule_booking",
+        "send_confirmation",
+        "escalate",
+        "search_knowledge",
+    }
 )
 
 
@@ -99,6 +120,16 @@ def native_tools_for(tenant: TenantConfig, channel: str = "chat") -> list[BaseTo
     both meaningless down a phone line.
     """
     tools = list(NATIVE_TOOLS)
+    if tenant.has_calendar:
+        # Every channel, every bot with a calendar: a caller who can make a
+        # booking and not move it has been given half a receptionist.
+        tools.extend([cancel_booking, reschedule_booking])
+    else:
+        # Phase 9.6: no calendar connected. A bound booking tool would either
+        # fail on every call or, worse, invent availability; without the
+        # schema the model can only do what the prompt says instead — take
+        # the details and escalate.
+        tools = [t for t in tools if t.name not in _BOOKING_TOOL_NAMES]
     if tenant.knowledge.enabled:
         tools.append(search_knowledge)
     if channel == "chat":

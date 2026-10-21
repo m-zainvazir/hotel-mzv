@@ -40,11 +40,21 @@ def _compile(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
 
 def classify_emergency(text: str, tenant: TenantConfig) -> EmergencyVerdict:
     """Flag trade-specific danger patterns in a single caller utterance."""
-    if not text or not text.strip():
+    return match_patterns(text, tenant.emergency.keywords)
+
+
+def classify_handoff(text: str, tenant: TenantConfig) -> EmergencyVerdict:
+    """Flag a request that belongs with staff (`emergency.handoff_keywords`).
+    Same matcher, different consequence — see that field's docstring."""
+    return match_patterns(text, tenant.emergency.handoff_keywords)
+
+
+def match_patterns(text: str, patterns: list[str]) -> EmergencyVerdict:
+    if not text or not text.strip() or not patterns:
         return EmergencyVerdict(False)
 
     matches: list[str] = []
-    for pattern in _compile(tuple(tenant.emergency.keywords)):
+    for pattern in _compile(tuple(patterns)):
         found = pattern.search(text)
         if found:
             matches.append(found.group(0).lower())

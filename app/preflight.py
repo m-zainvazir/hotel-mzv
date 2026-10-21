@@ -97,6 +97,38 @@ def verify_production_settings(settings: Settings) -> list[str]:
             "write to Supabase and never reach the running app, which keeps "
             "reading content/tenants/*.json. Set TENANT_SOURCE=supabase."
         )
+    if settings.whatsapp_enabled:
+        # Fail CLOSED, unlike the dev-time convention above: an unsigned
+        # webhook accepts forged messages that spend per-message money and
+        # can book real jobs, and nothing downstream would notice.
+        if not settings.whatsapp_app_secret:
+            problems.append(
+                "WHATSAPP_ENABLED=true but WHATSAPP_APP_SECRET is unset — webhook "
+                "signatures (X-Hub-Signature-256) could not be verified, so anyone "
+                "could post forged WhatsApp messages."
+            )
+        if not settings.whatsapp_verify_token:
+            problems.append(
+                "WHATSAPP_ENABLED=true but WHATSAPP_VERIFY_TOKEN is unset — Meta's "
+                "webhook verification handshake could never succeed."
+            )
+        if not (settings.legal_contact_email or "").strip():
+            problems.append(
+                "WHATSAPP_ENABLED=true but LEGAL_CONTACT_EMAIL is unset — /privacy and "
+                "/data-deletion (which Meta requires before it will publish the app) "
+                "would give people no way to reach you."
+            )
+        if settings.whatsapp_capture_dir is not None:
+            problems.append(
+                "WHATSAPP_CAPTURE_DIR is set in production — it writes every raw "
+                "webhook (customer numbers, names, message text) to disk. It is a "
+                "dev-box tool for building test fixtures; unset it."
+            )
+        if settings.whatsapp_tech_provider and not settings.whatsapp_embedded_signup_config_id:
+            problems.append(
+                "WHATSAPP_TECH_PROVIDER=true but WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID is "
+                "unset — 'Move to the client's own account' would open a broken signup."
+            )
 
     key_field = _PROVIDER_API_KEY_FIELDS.get(settings.llm_provider)
     if key_field and not getattr(settings, key_field, None):

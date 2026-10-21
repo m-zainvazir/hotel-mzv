@@ -60,6 +60,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from app import log_once
 from app.config import get_settings
 from app.tenancy.secrets import (
     TenantSecretError,
@@ -268,8 +269,14 @@ async def _post_token(
     if response.status_code >= 400:
         # Logged, never re-raised verbatim — this module sits under the same
         # "raw provider text never leaks upstream" rule as calcom.py.
-        logger.warning(
-            "calcom oauth token endpoint %d: %s", response.status_code, response.text[:200]
+        # Keyed by the (public, per-tenant) client id: a dead grant waiting on
+        # a person to re-authorize is retried by keep-warm every few minutes.
+        log_once.failed(
+            logger,
+            f"calcom-token:{body.get('client_id')}",
+            "calcom oauth token endpoint %d: %s",
+            response.status_code,
+            response.text[:200],
         )
         raise CalcomOAuthError(
             f"token request rejected ({response.status_code}) — the grant may be revoked"
@@ -367,6 +374,9 @@ async def access_token_for(tenant_id: str, *, client: httpx.AsyncClient | None =
 
     with _lock:
         _cache[tenant_id] = (expires_at, access_token)
+    log_once.recovered(
+        logger, f"calcom-token:{client_id}", "calcom oauth for %s works again", tenant_id
+    )
 
     # Some authorization servers rotate the refresh token on every use —
     # if this one did, the old value in Vault would fail on the NEXT

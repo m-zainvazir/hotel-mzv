@@ -13,7 +13,7 @@ from app.tools.context import MissingTenantContextError
 from app.tools.emergency_tools import is_emergency
 from app.tools.formatting import normalize_phone, parse_iso
 from app.tools.messaging_tools import escalate, send_confirmation
-from app.tools.registry import NATIVE_TOOLS, SLOW_TOOLS
+from app.tools.registry import ALL_NATIVE_TOOLS, NATIVE_TOOLS, SLOW_TOOLS
 from tests.conftest import tool_config
 
 
@@ -34,7 +34,11 @@ def test_critical_path_tools_are_all_native():
         "escalate",
         "is_emergency",
     }
-    assert SLOW_TOOLS <= {t.name for t in NATIVE_TOOLS} | {"search_knowledge"}
+    # Every slow tool must be a native one — `ALL_NATIVE_TOOLS`, since the
+    # conditional natives (`search_knowledge`) and the unconditional-but-
+    # not-in-the-fixed-five ones (`cancel_booking`, `reschedule_booking`)
+    # touch a calendar too and need the same spoken acknowledgement.
+    assert SLOW_TOOLS <= {t.name for t in ALL_NATIVE_TOOLS}
 
 
 async def test_check_availability_returns_bookable_slots(hotel):

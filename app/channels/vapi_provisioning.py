@@ -112,7 +112,7 @@ def build_assistant_payload(
         "name": f"{tenant.name} receptionist",
         # Spoken instantly by TTS with no LLM round trip — the cheapest latency
         # win available (plan §13).
-        "firstMessage": tenant.greeting,
+        "firstMessage": tenant.opening_line,
         "maxDurationSeconds": tenant.vapi.max_duration_seconds,
         "silenceTimeoutSeconds": tenant.vapi.silence_timeout_seconds,
         "model": model,

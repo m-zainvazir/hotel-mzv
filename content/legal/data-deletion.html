@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delete your data — ${operator_name}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 46rem;
+         margin: 0 auto; padding: 2rem 1rem 4rem; }
+  h1 { font-size: 1.7rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.15rem; margin-top: 2rem; }
+  .muted { opacity: .7; }
+  li { margin: .35rem 0; }
+</style>
+</head>
+<body>
+<h1>Delete your data</h1>
+<p class="muted">${operator_name} · last updated ${updated}</p>
+
+<h2>Without asking</h2>
+<p>Most of what you share is deleted automatically: conversation memory after 48 hours, and chat,
+WhatsApp and call transcripts after 30 days. See the <a href="${base_url}/privacy">privacy
+policy</a> for details.</p>
+
+<h2>To delete everything now</h2>
+<ol>
+  <li>Email ${contact} with the subject <strong>"Delete my data"</strong>.</li>
+  <li>Include the <strong>phone number</strong> you used to message or call, and the name of the
+      <strong>business</strong> you contacted.</li>
+  <li>We delete the transcripts, conversation history and bookings linked to that number within
+      <strong>30 days</strong> and reply to confirm. If the business must keep a booking record
+      (for example, for a stay you have already had), we tell you what was kept and why.</li>
+</ol>
+</body>
+</html>

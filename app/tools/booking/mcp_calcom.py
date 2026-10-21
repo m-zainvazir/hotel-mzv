@@ -30,11 +30,12 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any
 
+from app import log_once
 from app.config import Settings, get_settings
 from app.db.factory import get_store
 from app.db.models import Job, JobStatus
@@ -49,7 +50,7 @@ from app.tools.booking.base import (
     Slot,
     SlotUnavailableError,
 )
-from app.tools.booking.calcom import _schedule_from_calcom
+from app.tools.booking.calcom import _schedule_from_calcom, _schedule_id_of
 
 logger = logging.getLogger(__name__)
 
@@ -180,10 +181,16 @@ class McpBookingProvider(BookingProvider):
              "timeZone", "availability": [{"days": [...], "startTime",
              "endTime"}], "isDefault", "overrides"}}
 
-        Reads the *default* schedule for the same reason the REST provider
-        does: resolving the event type's own `scheduleId` costs an extra
-        round trip for a value that has been the default on every account
-        this has run against.
+        Prefers the event type's OWN schedule (`get_event_type` →
+        `scheduleId` → `get_schedule`, both confirmed live 2026-10-01): one
+        Cal.com account can host several bots, each on its own schedule —
+        `harbor-view-suites` books maintenance 08:00-22:00 on an account
+        whose default is hotel-mzv's 07:00-22:00 front desk. Reading only the
+        default quoted the wrong bot's hours. An event type with no explicit
+        schedule (`scheduleId: null` means "use the default") or any failure
+        resolving it falls back to `get_default_schedule`. The extra round
+        trips are paid once per cache window (app/tools/booking/schedule.py),
+        never per turn.
 
         Note what is NOT done here: inferring hours from a `get_availability`
         sweep. That's the obvious fallback and it is actively wrong — a
@@ -192,8 +199,45 @@ class McpBookingProvider(BookingProvider):
         availability" instead of quoting hours) beats confident fiction.
         """
         session = await self._session_for(tenant.tenant_id)
+        schedule_id = await self._event_type_schedule_id(tenant, session)
+        if schedule_id is not None:
+            try:
+                data = await _call_tool(
+                    tenant.tenant_id, session, "get_schedule", {"scheduleId": schedule_id}
+                )
+                schedule = _schedule_from_calcom(data)
+                if schedule is not None:
+                    return schedule
+            except BookingError as exc:
+                logger.warning(
+                    "could not read schedule %s for tenant=%s, using the default: %s",
+                    schedule_id,
+                    tenant.tenant_id,
+                    exc,
+                )
         data = await _call_tool(tenant.tenant_id, session, "get_default_schedule", {})
         return _schedule_from_calcom(data)
+
+    async def _event_type_schedule_id(self, tenant: TenantConfig, session: Any) -> int | None:
+        """The tenant-wide event type's own `scheduleId`, or None for "use
+        the account default" (no event type, `scheduleId: null`, or any
+        failure — this only ever picks which hours to quote)."""
+        event_type_id = tenant.booking.event_type_id
+        if event_type_id is None:
+            return None
+        try:
+            data = await _call_tool(
+                tenant.tenant_id, session, "get_event_type", {"eventTypeId": event_type_id}
+            )
+        except BookingError as exc:
+            logger.warning(
+                "could not read event type %s for tenant=%s: %s",
+                event_type_id,
+                tenant.tenant_id,
+                exc,
+            )
+            return None
+        return _schedule_id_of(data)
 
     # --- mutations ---------------------------------------------------------
 
@@ -346,9 +390,10 @@ class McpBookingProvider(BookingProvider):
         start = new_start.astimezone(tenant.tz)
         end = start + (job.scheduled_end - job.scheduled_start)
 
+        updates: dict[str, Any] = {"scheduled_start": start, "scheduled_end": end}
         if job.calendar_event_id:
             session = await self._session_for(tenant.tenant_id)
-            await _call_tool(
+            data = await _call_tool(
                 tenant.tenant_id,
                 session,
                 "reschedule_booking",
@@ -357,9 +402,25 @@ class McpBookingProvider(BookingProvider):
                     "start": start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
                 },
             )
-        return await self._store.aupdate(
-            job.model_copy(update={"scheduled_start": start, "scheduled_end": end})
-        )
+            # Cal.com does not move a booking — it cancels the old one and
+            # creates a new one with a NEW uid. Discarding the response left
+            # `calendar_event_id` pointing at the cancelled original, so the
+            # next cancel/reschedule for that job addressed a booking that no
+            # longer existed and came back a flat `400`. Found the first time
+            # anything called these at all: they shipped in Phase 9 Part A
+            # with nothing exercising them, exactly as CLAUDE.md warned.
+            moved_uid = (data or {}).get("uid") or (data or {}).get("id")
+            if moved_uid:
+                updates["calendar_event_id"] = str(moved_uid)
+            else:
+                logger.warning(
+                    "calcom mcp reschedule returned no uid tenant=%s job=%s — keeping %s, "
+                    "which may now be stale",
+                    tenant.tenant_id,
+                    job.id,
+                    job.calendar_event_id,
+                )
+        return await self._store.aupdate(job.model_copy(update=updates))
 
     async def _require_job(self, tenant: TenantConfig, job_id: str) -> Job:
         job = await self._store.aget(tenant.tenant_id, job_id)
@@ -551,7 +612,7 @@ def _metadata(tenant: TenantConfig, job: Job, request: BookingRequest) -> dict[s
 
 _session_lock = RLock()
 #: tenant_id -> (created_at_monotonic, connection_fingerprint, exit_stack, session)
-_session_cache: dict[str, tuple[float, str, AsyncExitStack, Any]] = {}
+_session_cache: dict[str, tuple[float, str, _SessionOwner, Any]] = {}
 
 
 async def _connection_for(tenant_id: str, settings: Settings) -> dict[str, Any]:
@@ -615,22 +676,78 @@ async def _get_session(tenant_id: str, settings: Settings, connector: Connector)
             raise BookingError("the calendar rejected this business's authorization") from exc
 
 
+class _SessionOwner:
+    """Opens, holds and closes one MCP session from a single dedicated task.
+
+    The mcp SDK's transport runs inside an anyio task group, whose cancel
+    scope must be exited by the SAME task that entered it. The cache
+    outlives any one request, so the old design — enter the context in
+    whichever task asked first, `aclose()` it from whichever task found it
+    stale — closed from the wrong task every time a session expired or its
+    token rotated: `RuntimeError: Attempted to exit cancel scope in a
+    different task than it was entered in`, raised straight into the turn
+    that happened to trigger the reconnect. Observed live (2026-10-01) as a
+    `check_availability` spinner that never finished, once session warm-up
+    (app/brain/warmup.py) made "opened in one task, closed in another" the
+    norm rather than the exception.
+
+    Here the owner task enters the context, parks until asked to stop, and
+    exits it itself — so a close is always from the right task, whoever
+    requests it.
+    """
+
+    def __init__(self, connector: Connector, connection: dict[str, Any]) -> None:
+        self._connector = connector
+        self._connection = connection
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task | None = None
+
+    async def open(self) -> Any:
+        ready: asyncio.Future = asyncio.get_running_loop().create_future()
+
+        async def own() -> None:
+            try:
+                async with self._connector(self._connection) as session:
+                    ready.set_result(session)
+                    await self._stop.wait()
+            except BaseException as exc:  # noqa: BLE001 — reported via `ready` or logged
+                if not ready.done():
+                    ready.set_exception(exc)
+                elif not isinstance(exc, asyncio.CancelledError):
+                    logger.debug("calcom mcp session closed with %s: %s", type(exc).__name__, exc)
+
+        self._task = asyncio.create_task(own())
+        try:
+            return await ready
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        self._stop.set()
+        task = self._task
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+            task.cancel()
+
+
 async def _open_session(
     tenant_id: str, connection: dict[str, Any], connector: Connector, now: float
 ) -> Any:
-    stack = AsyncExitStack()
+    stack = _SessionOwner(connector, connection)
     try:
-        session = await stack.enter_async_context(connector(connection))
+        session = await stack.open()
     except BookingError:
-        await stack.aclose()
         raise
     except Exception as exc:
-        await stack.aclose()
         if _connect_failure_is_auth(exc):
             raise _ConnectAuthError from exc
         raise BookingError("could not reach the calendar") from exc
 
-    old_stack: AsyncExitStack | None = None
+    old_stack: _SessionOwner | None = None
     with _session_lock:
         existing = _session_cache.get(tenant_id)
         if existing is not None:
@@ -702,11 +819,67 @@ async def _default_connector(connection: dict[str, Any]):
             yield session
 
 
+async def keep_session_warm(tenant_id: str, *, max_age: float) -> None:
+    """Open a fresh Cal.com MCP session for `tenant_id` if its cached one is
+    missing or older than `max_age`, so the next `check_availability` finds a
+    live session instead of paying the handshake + OAuth token fetch (several
+    seconds cold). For the keep-warm loop only (app/brain/warmup.py). Never
+    raises: a calendar outage must cost a warm-up, never a crash.
+    """
+    settings = get_settings()
+    with _session_lock:
+        cached = _session_cache.get(tenant_id)
+    if cached is not None and time.monotonic() - cached[0] < max_age:
+        return
+    try:
+        connection = await _connection_for(tenant_id, settings)
+        stack = _SessionOwner(_default_connector, connection)
+        session = await stack.open()
+    except Exception as exc:  # noqa: BLE001
+        log_once.failed(
+            logger,
+            f"calcom-keepwarm:{tenant_id}",
+            "calcom mcp keep-warm for %s skipped: %s",
+            tenant_id,
+            log_once.cause(exc),
+        )
+        return
+    log_once.recovered(
+        logger, f"calcom-keepwarm:{tenant_id}", "calcom mcp for %s is back", tenant_id
+    )
+    with _session_lock:
+        existing = _session_cache.get(tenant_id)
+        _session_cache[tenant_id] = (time.monotonic(), _fingerprint(connection), stack, session)
+    if existing is not None:
+        # NOT closed now: a customer's turn may be mid-call on it. Unlike a
+        # reconnect after a failure (where the old session is known bad), a
+        # keep-warm swap retires a healthy session, so it gets a grace period.
+        _retire_later(existing[2])
+
+
+#: Sessions swapped out by keep-warm, each with the task that closes it after
+#: a grace period. The session is held here, not only inside the task: a task
+#: cancelled before its first step never enters its own `try`, so shutdown
+#: right after a swap would skip a `finally`-based close entirely.
+_retiring: dict[asyncio.Task, _SessionOwner] = {}
+_RETIRE_GRACE_SECONDS = 60.0
+
+
+def _retire_later(stack: _SessionOwner) -> None:
+    async def _close() -> None:
+        await asyncio.sleep(_RETIRE_GRACE_SECONDS)
+        await stack.aclose()
+
+    task = asyncio.get_running_loop().create_task(_close())
+    _retiring[task] = stack
+    task.add_done_callback(lambda done: _retiring.pop(done, None))
+
+
 async def aclose_calcom_mcp_sessions() -> None:
     """Call on process shutdown so open MCP sessions close cleanly.
 
     Mirrors `app/tools/http_client.py::close_shared_clients` for the same
-    reason: a cached session's `AsyncExitStack` holds a live
+    reason: a cached session's `_SessionOwner` holds a live
     `streamablehttp_client` + `ClientSession` pair open indefinitely (that's
     the whole point of the cache), and nothing else in the process ever
     closes it. Left uncalled, the interpreter tears the still-open async
@@ -719,7 +892,16 @@ async def aclose_calcom_mcp_sessions() -> None:
     with _session_lock:
         stacks = [entry[2] for entry in _session_cache.values()]
         _session_cache.clear()
-    for stack in stacks:
+    # Sessions keep-warm swapped out may still be waiting out their grace
+    # period: stop the wait and close them here (`aclose` is idempotent, so
+    # one whose own close already ran is a no-op).
+    retiring = list(_retiring.items())
+    _retiring.clear()
+    for task, _ in retiring:
+        task.cancel()
+    if retiring:
+        await asyncio.gather(*(task for task, _ in retiring), return_exceptions=True)
+    for stack in [*stacks, *(stack for _, stack in retiring)]:
         await stack.aclose()
 
 
@@ -732,3 +914,4 @@ def reset_session_cache() -> None:
     """
     with _session_lock:
         _session_cache.clear()
+    _retiring.clear()

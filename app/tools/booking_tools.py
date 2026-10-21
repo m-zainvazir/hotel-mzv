@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
+from app.db.factory import get_store
+from app.db.models import JobStatus
 from app.tools.booking.base import BookingError, BookingRequest, SlotUnavailableError
-from app.tools.context import channel_from_config, tenant_from_config
+from app.tools.booking.reference import find_by_reference, reference_for
+from app.tools.context import record_channel_from_config, tenant_from_config
 from app.tools.formatting import (
     dial_code_for,
     format_slots,
@@ -162,6 +165,46 @@ async def check_availability(
     return text, artifact
 
 
+async def _safe_reference(tenant, job) -> str | None:
+    """The job's four-digit reference, or `None` if anything at all goes wrong.
+
+    Deliberately swallows every failure. The booking is already made by the
+    time this runs — on a real calendar, with the caller waiting — so a
+    reference lookup must never be able to turn a successful booking into an
+    error. Found live: the store timed out reading `/jobs`, the exception
+    escaped `book_job`, and a booking that Cal.com had genuinely accepted
+    came back to the model as a failure it would have apologised for.
+    """
+    if not tenant.booking.reference_ids:
+        return None
+    try:
+        short = await reference_for(get_store(), tenant, job)
+    except Exception:
+        logger.warning(
+            "could not derive a booking reference tenant=%s job=%s — booking stands",
+            tenant.tenant_id,
+            job.id,
+            exc_info=True,
+        )
+        return None
+    if short is None:
+        logger.warning(
+            "no booking reference available tenant=%s job=%s (date full?)",
+            tenant.tenant_id,
+            job.id,
+        )
+    return short
+
+
+def _reference_line(short: str | None) -> str:
+    if not short:
+        return ""
+    return (
+        f" Booking reference {short}. READ THIS NUMBER OUT and tell them to quote it "
+        "if they need to change or cancel."
+    )
+
+
 @tool
 async def book_job(
     service: str,
@@ -186,7 +229,8 @@ async def book_job(
     Returns the job id — pass it to `send_confirmation`.
     """
     tenant = tenant_from_config(config)
-    channel = channel_from_config(config)
+    # Recorded, not behavioural: "whatsapp" for a WhatsApp turn (Phase 9.5).
+    channel = record_channel_from_config(config)
 
     matched = tenant.find_service(service)
     if matched is None:
@@ -247,8 +291,183 @@ async def book_job(
 
     logger.info("booked job=%s tenant=%s service=%s", job.id, tenant.tenant_id, job.service_slug)
     where = f" at {job.address}" if job.address else ""
+
+    reference = _reference_line(await _safe_reference(tenant, job))
+
     return (
         f"BOOKED job_id={job.id} — {job.service_name} for {job.customer_name} on "
-        f"{speakable_datetime(job.scheduled_start, tenant.tz)}{where}. "
+        f"{speakable_datetime(job.scheduled_start, tenant.tz)}{where}.{reference} "
         f"Now call send_confirmation with job_id={job.id}, then tell the caller it's confirmed."
+    )
+
+
+async def _resolve_job(tenant, reference: str, when_iso: str, customer_phone: str):
+    """Find the one booking the caller means, or explain what's missing.
+
+    Returns `(job, None)` on success and `(None, "ERROR: …")` when the model
+    has to go back and ask. Three ways in, because a caller who has lost
+    their reference is still a caller with a booking: the reference, the
+    date and time, or their phone number.
+    """
+    store = get_store()
+    when = parse_iso(when_iso, tenant.tz) if when_iso.strip() else None
+
+    if reference.strip():
+        matches = await find_by_reference(
+            store, tenant, reference, on_date=when, horizon_days=tenant.booking.horizon_days
+        )
+        if not matches:
+            return None, (
+                f"ERROR: no booking found with reference {reference.strip()}"
+                + (f" on {when:%A %d %B}" if when else " in the next few weeks")
+                + ". Check the number with the caller, or ask for the date and time instead."
+            )
+        if len(matches) > 1:
+            days = ", ".join(
+                f"{job.scheduled_start.astimezone(tenant.tz):%A %d %B}" for job in matches
+            )
+            return None, (
+                f"ERROR: reference {reference.strip()} matches bookings on several days "
+                f"({days}) — the same number is reused each date. Ask the caller which day."
+            )
+        return matches[0], None
+
+    if when is not None:
+        window_start = when - timedelta(minutes=1)
+        window_end = when + timedelta(minutes=1)
+        candidates = [
+            job
+            for job in await store.alist_jobs(
+                tenant.tenant_id, since=window_start, until=window_end
+            )
+            if job.status == JobStatus.SCHEDULED
+        ]
+        if customer_phone.strip():
+            wanted = normalize_phone(customer_phone, dial_code_for(tenant))
+            candidates = [job for job in candidates if job.customer_phone == wanted]
+        if len(candidates) == 1:
+            return candidates[0], None
+        if not candidates:
+            return None, (
+                "ERROR: no booking found at that time. Ask the caller for their booking "
+                "reference, or check the date and time with them."
+            )
+        return None, (
+            "ERROR: more than one booking at that time. Ask the caller for their booking "
+            "reference or the name it was booked under."
+        )
+
+    return None, (
+        "ERROR: need the caller's booking reference, or the date and time of the booking. "
+        "Ask them for one."
+    )
+
+
+@tool
+async def cancel_booking(
+    reference: str = "",
+    when_iso: str = "",
+    customer_phone: str = "",
+    config: RunnableConfig = None,  # type: ignore[assignment]
+) -> str:
+    """Cancel an existing booking.
+
+    Identify it by the caller's four-digit `reference` where they have one;
+    otherwise by `when_iso` (the booked date and time) and optionally
+    `customer_phone`. Never guess between two bookings — if this comes back
+    asking which one, ask the caller.
+    """
+    tenant = tenant_from_config(config)
+    job, problem = await _resolve_job(tenant, reference, when_iso, customer_phone)
+    if problem:
+        return problem
+    assert job is not None
+
+    if job.status is JobStatus.CANCELLED:
+        return (
+            f"That booking ({job.service_name} on "
+            f"{speakable_datetime(job.scheduled_start, tenant.tz)}) was already cancelled. "
+            "Tell the caller, and offer to book a new time."
+        )
+
+    provider = get_booking_provider(tenant)
+    try:
+        cancelled = await provider.cancel(tenant, job.id)
+    except BookingError:
+        logger.exception("cancel failed tenant=%s job=%s", tenant.tenant_id, job.id)
+        return (
+            "ERROR: the calendar would not cancel that right now. Apologise, take the "
+            "caller's number, and say someone will call back to confirm the cancellation. "
+            "Do NOT say it is cancelled."
+        )
+
+    logger.info("cancelled job=%s tenant=%s", cancelled.id, tenant.tenant_id)
+    return (
+        f"CANCELLED — {cancelled.service_name} for {cancelled.customer_name} on "
+        f"{speakable_datetime(cancelled.scheduled_start, tenant.tz)} is cancelled. "
+        "Confirm that to the caller and offer to rebook if they want another time."
+    )
+
+
+@tool
+async def reschedule_booking(
+    new_start_iso: str,
+    reference: str = "",
+    when_iso: str = "",
+    customer_phone: str = "",
+    config: RunnableConfig = None,  # type: ignore[assignment]
+) -> str:
+    """Move an existing booking to a new time.
+
+    `new_start_iso` is the new slot — check_availability first, and use a
+    `slot_start_iso` it returned. Identify the existing booking the same way
+    `cancel_booking` does: by `reference`, or by `when_iso` plus optionally
+    `customer_phone`.
+    """
+    tenant = tenant_from_config(config)
+    new_start = parse_iso(new_start_iso, tenant.tz)
+    if new_start is None:
+        return f"ERROR: could not parse new_start_iso={new_start_iso!r}. Use ISO-8601."
+
+    job, problem = await _resolve_job(tenant, reference, when_iso, customer_phone)
+    if problem:
+        return problem
+    assert job is not None
+
+    if job.status is JobStatus.CANCELLED:
+        return (
+            "That booking was cancelled, so there is nothing to move. Offer to make a "
+            "new booking instead."
+        )
+
+    provider = get_booking_provider(tenant)
+    try:
+        moved = await provider.reschedule(tenant, job.id, new_start)
+    except SlotUnavailableError as exc:
+        return f"ERROR: {exc}. Call check_availability again and offer the caller new times."
+    except BookingError:
+        logger.exception("reschedule failed tenant=%s job=%s", tenant.tenant_id, job.id)
+        return (
+            "ERROR: the calendar would not move that right now. Apologise, take the caller's "
+            "number, and say someone will call back. Do NOT say it is moved."
+        )
+
+    logger.info(
+        "rescheduled job=%s tenant=%s to %s", moved.id, tenant.tenant_id, moved.scheduled_start
+    )
+
+    # A reference belongs to a date, so moving to another day means a new
+    # number — see app/tools/booking/reference.py. Telling the caller the old
+    # one still works would strand them.
+    moved_reference = await _safe_reference(tenant, moved)
+    reference_line = (
+        f" Their new booking reference is {moved_reference} — READ IT OUT."
+        if moved_reference
+        else ""
+    )
+
+    return (
+        f"MOVED — {moved.service_name} for {moved.customer_name} is now on "
+        f"{speakable_datetime(moved.scheduled_start, tenant.tz)}.{reference_line} "
+        "Confirm the new time to the caller."
     )

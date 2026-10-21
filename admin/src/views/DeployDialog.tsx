@@ -53,7 +53,7 @@ export function DeployDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deployed, setDeployed] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"chat" | "voice" | null>(null);
   const [target, setTarget] = useState<string | null>(null);
 
   useEffect(() => {
@@ -79,13 +79,14 @@ export function DeployDialog({
   }
 
   const shareUrl = absoluteShareUrl(detail?.share_url);
+  const voiceShareUrl = absoluteShareUrl(detail?.voice_share_url);
 
-  async function copyShareUrl(): Promise<void> {
-    if (!shareUrl) return;
+  async function copyShareUrl(url: string | null, which: "chat" | "voice"): Promise<void> {
+    if (!url) return;
     try {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await navigator.clipboard.writeText(url);
+      setCopied(which);
+      setTimeout(() => setCopied(null), 1500);
     } catch {
       // Clipboard needs a secure context; the input is selectable anyway.
       setError("Couldn't copy automatically — select the link and copy it.");
@@ -145,7 +146,7 @@ export function DeployDialog({
             )}
 
             <div class="admin-modal-block">
-              <h3>Share agent</h3>
+              <h3>Share agent — live chat</h3>
               <p class="admin-muted">
                 A permanent public link to the <strong>live</strong> bot. Unlike a Test Agent
                 link it never expires and doesn't follow your draft — safe to send to anyone.
@@ -153,14 +154,32 @@ export function DeployDialog({
               {shareUrl ? (
                 <div class="admin-share-row">
                   <input type="text" readOnly value={shareUrl} onClick={(e) => (e.target as HTMLInputElement).select()} />
-                  <button class="admin-btn admin-btn--secondary" onClick={copyShareUrl}>
-                    {copied ? "Copied" : "Copy"}
+                  <button class="admin-btn admin-btn--secondary" onClick={() => copyShareUrl(shareUrl, "chat")}>
+                    {copied === "chat" ? "Copied" : "Copy"}
                   </button>
                 </div>
               ) : (
                 <p class="admin-muted">
                   This bot has no widget key yet, so there's nothing to share. Add one in Config.
                 </p>
+              )}
+            </div>
+
+            <div class="admin-modal-block">
+              <h3>Share agent — live voice</h3>
+              <p class="admin-muted">
+                The same permanent link, for talking instead of typing: visitors tap the mic and
+                speak to the <strong>live</strong> bot in their browser. No phone number needed.
+              </p>
+              {voiceShareUrl ? (
+                <div class="admin-share-row">
+                  <input type="text" readOnly value={voiceShareUrl} onClick={(e) => (e.target as HTMLInputElement).select()} />
+                  <button class="admin-btn admin-btn--secondary" onClick={() => copyShareUrl(voiceShareUrl, "voice")}>
+                    {copied === "voice" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              ) : (
+                <p class="admin-muted">{detail.voice_share_note}</p>
               )}
             </div>
 

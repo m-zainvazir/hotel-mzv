@@ -9,8 +9,14 @@ from langchain_core.tools import tool
 
 from app.db.factory import get_store
 from app.db.supabase_store import SupabaseStoreError
-from app.tools.context import channel_from_config, tenant_from_config
+from app.tools.context import (
+    caller_number_from_config,
+    channel_from_config,
+    record_channel_from_config,
+    tenant_from_config,
+)
 from app.tools.formatting import dial_code_for, normalize_phone, speakable_datetime
+from app.tools.messaging.alerts import send_escalation_alerts
 from app.tools.messaging.base import MessagingError
 from app.tools.providers import get_escalator, get_notifier
 
@@ -102,34 +108,36 @@ async def escalate(
     tenant = tenant_from_config(config)
     channel = channel_from_config(config)
 
+    # On WhatsApp the customer's own number is known (Phase 9.5), so the
+    # staff alert carries a number to call back even when the model didn't
+    # think to pass one.
+    callback_number = callback_number or caller_number_from_config(config) or ""
     normalized = (
         normalize_phone(callback_number, dial_code_for(tenant)) if callback_number else None
     )
+    # The escalator is chosen by the BRAIN channel: a WhatsApp turn is
+    # "chat", so it can never be mistaken for a call that can warm-transfer.
     escalator = get_escalator(tenant, channel)
     escalation = await escalator.escalate(
         tenant,
         reason=reason,
         caller_summary=caller_summary,
         callback_number=normalized,
-        channel=channel,
+        channel=record_channel_from_config(config),
     )
 
-    try:
-        await get_notifier(tenant).send_sms(
-            tenant,
-            to=tenant.emergency.escalation_phone,
-            body=tenant.emergency.alert_template.format(
-                customer_name=caller_summary or "caller",
-                customer_phone=normalized or "unknown",
-                reason=reason,
-            ),
-            kind="alert",
-        )
-    except MessagingError:
-        # The escalation itself (and any warm transfer) must stand even when
-        # the alert text fails — e.g. an unverified/placeholder on-call
-        # number. Losing the SMS is bad; losing the whole escalation is worse.
-        logger.exception("alert sms failed tenant=%s — escalation still stands", tenant.tenant_id)
+    # Every configured alert channel (SMS / Slack / ntfy) fires here. Never
+    # raises: the escalation itself (and any warm transfer) must stand even
+    # when an alert fails — losing the alert is bad; losing the escalation is
+    # worse.
+    await send_escalation_alerts(
+        tenant,
+        body=tenant.emergency.alert_template.format(
+            customer_name=caller_summary or "caller",
+            customer_phone=normalized or "unknown",
+            reason=reason,
+        ),
+    )
 
     # Only promise a handoff the escalator can actually perform. A transfer
     # can still fail for reasons we cannot see (destination not reachable,

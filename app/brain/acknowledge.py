@@ -44,9 +44,10 @@ def acknowledgement_for(tool_name: str, channel: str = "chat") -> str:
     """A short, natural line to say while `tool_name` runs.
 
     Looks for a `"{tool_name}.{channel}"` key first (e.g. `escalate.voice`),
-    falling back to the bare tool name and then the shared default. This
-    matters for `escalate`: "putting you through now" is only true on voice —
-    saying it on chat, where nothing is transferred, would be a lie.
+    falling back to the bare tool name and then the shared default. Never
+    promise a transfer in one: this has no tenant, so it can't know whether
+    THIS bot can warm-transfer (both real bots can't). The `escalate` tool
+    result tells the model what's true; the filler must be true either way.
     """
     fillers = _fillers()
     choices = (

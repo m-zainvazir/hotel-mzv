@@ -171,11 +171,16 @@ def hermetic_settings():
         for key in [name.upper() for name in Settings.model_fields]
         if key in os.environ
     }
+    # The keep-warm loop (app/brain/warmup.py) would start inside every
+    # TestClient's lifespan and reach for MCP servers and Cal.com. Tests that
+    # exercise it call it directly.
+    os.environ["KEEP_WARM_INTERVAL_SECONDS"] = "0"
     reset_settings_cache()
 
     yield
 
     Settings.model_config["env_file"] = original_env_file
+    os.environ.pop("KEEP_WARM_INTERVAL_SECONDS", None)
     os.environ.update(stashed)
     reset_settings_cache()
 
@@ -247,6 +252,18 @@ def isolated_runtime():
     reset_rate_limits()
     reset_voice_overrides()
     seed_acknowledgements(1234)
+    # Phase 9.5: the webhook's de-duplication set is process-global, and the
+    # fixtures reuse message ids — a delivery "seen" in one test would be
+    # silently dropped as a duplicate in the next.
+    from app.channels.whatsapp import reset_whatsapp_webhook_state
+    from app.channels.whatsapp_turns import reset_whatsapp_runner
+
+    reset_whatsapp_webhook_state()
+    reset_whatsapp_runner()
+    # A failure logged once in one test would be DEBUG-only in the next.
+    from app.log_once import reset_log_once
+
+    reset_log_once()
     yield
     reset_settings_cache()
     get_store().reset()

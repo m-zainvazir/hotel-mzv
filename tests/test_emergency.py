@@ -71,9 +71,55 @@ async def test_node_never_clears_a_raised_flag(hotel):
         "emergency": True,
         "messages": [HumanMessage(content="ok, thanks")],
     }
-    assert await emergency_check(state) == {}
+    # The per-turn handoff fields may be written; the emergency flag may not.
+    assert "emergency" not in await emergency_check(state)
 
 
 async def test_node_ignores_turns_with_no_caller_message(hotel):
     state = {"tenant_id": hotel.tenant_id, "messages": [AIMessage(content="hello?")]}
     assert await emergency_check(state) == {}
+
+
+async def test_a_handoff_phrase_flags_this_turn_only(hotel, override_tenant):
+    """`emergency.handoff_keywords`: put "call escalate now" at the top of the
+    turn's rules — measured, a prompt-only handoff rule was skipped 1 in 4."""
+    tenant = hotel.model_copy(
+        update={
+            "emergency": hotel.emergency.model_copy(
+                update={"handoff_keywords": ["charged twice", "refund"]}
+            )
+        }
+    )
+    override_tenant(tenant)
+    flagged = await emergency_check(
+        {"tenant_id": hotel.tenant_id, "messages": [HumanMessage("I was charged twice!")]}
+    )
+    assert flagged["handoff_requested"] is True
+    assert flagged.get("emergency") is False
+
+    calm = await emergency_check(
+        {
+            "tenant_id": hotel.tenant_id,
+            "handoff_requested": True,
+            "messages": [HumanMessage("thanks, that's all")],
+        }
+    )
+    assert calm["handoff_requested"] is False
+
+
+def test_the_handoff_instruction_reaches_the_prompt(hotel):
+    from app.brain.prompts.system import render_system_prompt
+
+    plain = render_system_prompt(hotel, channel="voice")
+    flagged = render_system_prompt(
+        hotel, channel="voice", handoff=True, handoff_reason="caller mentioned: refund"
+    )
+    assert "NEEDS STAFF" not in plain
+    assert "NEEDS STAFF" in flagged and "Call escalate NOW" in flagged
+
+
+def test_an_emergency_outranks_a_handoff(hotel):
+    from app.brain.prompts.system import render_system_prompt
+
+    both = render_system_prompt(hotel, channel="voice", emergency=True, handoff=True)
+    assert "EMERGENCY CLASSIFIER" in both and "NEEDS STAFF" not in both

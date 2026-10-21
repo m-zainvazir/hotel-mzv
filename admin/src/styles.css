@@ -252,8 +252,11 @@ table.admin-table tr:hover td {
 .admin-field input[type="password"],
 .admin-field select,
 .admin-field textarea {
-  background: transparent;
-  color: inherit;
+  /* Not `transparent`: a native <select>'s option list takes its background
+     from the select itself, and "transparent" makes the browser fall back to
+     white — under dark mode that's light text on a white list, unreadable. */
+  background-color: var(--admin-surface);
+  color: var(--admin-text);
   border: 1px solid var(--admin-border);
   border-radius: 0.4rem;
   padding: 0.4rem 0.6rem;
@@ -483,7 +486,10 @@ button.admin-btn--danger {
 }
 
 .admin-modal {
-  background: var(--admin-panel, #0f172a);
+  /* Theme-aware: `var(--admin-panel, #0f172a)` named a variable that doesn't
+     exist, so the box was always dark — dark text on dark in light mode. */
+  background: var(--admin-surface);
+  color: var(--admin-text);
   border: 1px solid var(--admin-border);
   border-radius: 0.75rem;
   padding: 1.25rem 1.5rem 1.5rem;
@@ -634,4 +640,114 @@ button.admin-btn--danger {
   border-radius: 0.5rem;
   padding: 0.75rem;
   margin-top: 0.75rem;
+}
+
+/* Four-way switch (Config → Interface → Show tool calls). */
+.admin-segmented {
+  display: inline-flex;
+  border: 1px solid var(--admin-border);
+  border-radius: 999px;
+  padding: 3px;
+  gap: 2px;
+  width: fit-content;
+}
+
+button.admin-segmented-option {
+  border: 0;
+  background: transparent;
+  color: var(--admin-muted);
+  padding: 0.35rem 0.95rem;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+button.admin-segmented-option--on {
+  background: var(--admin-accent);
+  color: #fff;
+}
+
+/* Phase 9.6 — Connections cards and the collapsed Advanced block. */
+.admin-connections {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.admin-connection {
+  border: 1px solid var(--admin-border);
+  border-radius: 0.6rem;
+  padding: 0.7rem 0.85rem;
+  background: var(--admin-bg);
+}
+
+.admin-connection--form {
+  margin-top: 0.75rem;
+  border-style: dashed;
+}
+
+.admin-connection-head {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.admin-connection-head .admin-badge {
+  margin-left: auto;
+}
+
+.admin-connection-detail {
+  margin-top: 0.25rem;
+  font-size: 0.85rem;
+}
+
+.admin-connection-secrets,
+.admin-connection-actions {
+  margin-top: 0.5rem;
+}
+
+.admin-advanced {
+  margin: 1rem 0;
+}
+
+.admin-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0.6rem 0;
+}
+
+/* Every native control, inside a form field or not (the deploy dialog, the
+   AI Prompt tab, Connections' inline key boxes), gets the theme's colours
+   explicitly — the same white-list-in-dark-mode bug otherwise reappears on
+   any control that isn't wrapped in .admin-field. */
+select,
+select option,
+select optgroup,
+input[type="text"],
+input[type="password"],
+input[type="number"],
+input[type="time"],
+textarea {
+  background-color: var(--admin-surface);
+  color: var(--admin-text);
+}
+
+select option:checked {
+  background-color: var(--admin-accent);
+  color: #fff;
+}
+
+.admin-modal--confirm {
+  width: min(30rem, 100%);
+  margin-top: 6rem;
+}
+
+.admin-modal--confirm .admin-modal-header h2 {
+  font-size: 1.05rem;
+}
+
+.admin-modal-actions {
+  justify-content: flex-end;
+  margin-top: 1rem;
 }

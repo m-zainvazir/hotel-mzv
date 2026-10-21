@@ -11,23 +11,11 @@ test_mcp_loader.py's job).
 
 from __future__ import annotations
 
-import importlib
-
 from langchain_core.messages import ToolMessage
 
 from app.brain.runner import stream_turn
 from tests._mcp_fakes import fake_tool
 from tests.conftest import ai
-
-# app/brain/nodes/__init__.py does `from .reason import reason`, which
-# rebinds the `nodes` package's `reason` *attribute* to the function —
-# shadowing the submodule for any attribute-chain lookup, including
-# `import app.brain.nodes.reason as x` (that statement also resolves via
-# attribute access on the parent package, not via sys.modules). Only
-# `importlib.import_module`, which returns the sys.modules entry directly,
-# reliably gets the real submodule object to patch.
-_reason_module = importlib.import_module("app.brain.nodes.reason")
-_tools_module = importlib.import_module("app.brain.nodes.tools")
 
 
 def _last_tool_message(messages) -> ToolMessage:
@@ -41,11 +29,12 @@ async def _install_fake_mcp(monkeypatch, tools):
     async def _fake_load(tenant, *, client=None):
         return list(tools)
 
-    # Both nodes did `from app.mcp.client import load_mcp_tools` at import
-    # time, so each holds its own local binding — patching the source
-    # module's attribute alone would not reach either call site.
-    monkeypatch.setattr(_reason_module, "load_mcp_tools", _fake_load)
-    monkeypatch.setattr(_tools_module, "load_mcp_tools", _fake_load)
+    # Phase 9.6: both nodes now reach MCP through one call,
+    # `app.external.external_tools_for`, which imports `load_mcp_tools` from
+    # its home module at call time — so patching that module reaches both.
+    import app.mcp.client as mcp_client
+
+    monkeypatch.setattr(mcp_client, "load_mcp_tools", _fake_load)
 
 
 async def test_an_mcp_tool_bound_in_reason_is_executed_by_the_tools_node(

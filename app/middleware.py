@@ -10,6 +10,7 @@ same raw-ASGI shape for the same reason; this follows it.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from contextvars import ContextVar
@@ -56,6 +57,37 @@ def redacted_path(path: str) -> str:
         if path.startswith(prefix) and len(path) > len(prefix):
             return f"{prefix}<redacted>"
     return path
+
+
+#: Query parameters whose VALUE is a secret. uvicorn's own access logger
+#: writes the full path *with* query string (`get_path_with_query_string`)
+#: and `app/logging_config.py` propagates it into the app's handler — so a
+#: secret in a query string is copied into production logs on every request
+#: unless something rewrites it. Meta's webhook verification puts our verify
+#: token in exactly such a parameter (Phase 9.5).
+_SECRET_QUERY_PARAMS = ("hub.verify_token",)
+_SECRET_QUERY_RE = re.compile(
+    r"(?P<key>(?:" + "|".join(re.escape(p) for p in _SECRET_QUERY_PARAMS) + r")=)[^&\s\"]*"
+)
+
+
+def redact_query_secrets(text: str) -> str:
+    """`...?hub.verify_token=abc&x=1` -> `...?hub.verify_token=<redacted>&x=1`."""
+    return _SECRET_QUERY_RE.sub(r"\g<key><redacted>", text)
+
+
+class QuerySecretFilter(logging.Filter):
+    """Installed on `uvicorn.access` (app/logging_config.py): rewrites any
+    secret query value in the record's arguments before it is formatted."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_query_secrets(arg) if isinstance(arg, str) else arg for arg in record.args
+            )
+        elif isinstance(record.msg, str):
+            record.msg = redact_query_secrets(record.msg)
+        return True
 
 
 class RequestContextMiddleware:

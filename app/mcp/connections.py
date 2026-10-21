@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app import log_once
 from app.config import get_settings
 from app.tenancy.models import McpServerConfig
 from app.tenancy.secrets import TenantSecretError, resolve_secret
@@ -76,17 +77,21 @@ async def build_connection(tenant_id: str, server: McpServerConfig) -> dict[str,
     if server.auth_secret_ref:
         try:
             secret = await resolve_secret(tenant_id, server.auth_secret_ref, env_value=None)
-        except TenantSecretError:
-            logger.warning(
-                "mcp server %s/%s: could not resolve secret %r — skipping this server",
+        except TenantSecretError as exc:
+            log_once.failed(
+                logger,
+                f"mcp-secret:{tenant_id}/{server.name}",
+                "mcp server %s/%s: could not resolve secret %r, skipping this server (%s)",
                 tenant_id,
                 server.name,
                 server.auth_secret_ref,
-                exc_info=True,
+                log_once.cause(exc),
             )
             return None
         if secret is None:
-            logger.warning(
+            log_once.failed(
+                logger,
+                f"mcp-secret:{tenant_id}/{server.name}",
                 "mcp server %s/%s: auth_secret_ref %r has no value in Vault — "
                 "skipping rather than connecting unauthenticated",
                 tenant_id,
@@ -94,6 +99,13 @@ async def build_connection(tenant_id: str, server: McpServerConfig) -> dict[str,
                 server.auth_secret_ref,
             )
             return None
+        log_once.recovered(
+            logger,
+            f"mcp-secret:{tenant_id}/{server.name}",
+            "mcp server %s/%s: secret found",
+            tenant_id,
+            server.name,
+        )
 
     url = server.url or ""
     headers = dict(server.headers)
@@ -138,15 +150,23 @@ async def _build_oauth_connection(
 
     try:
         token = await access_token_for(tenant_id)
-    except CalcomOAuthError:
-        logger.warning(
-            "mcp server %s/%s: could not resolve an OAuth access token — skipping this "
-            "server this turn",
+    except CalcomOAuthError as exc:
+        log_once.failed(
+            logger,
+            f"mcp-oauth:{tenant_id}/{server.name}",
+            "mcp server %s/%s: could not resolve an OAuth access token, skipping it (%s)",
             tenant_id,
             server.name,
-            exc_info=True,
+            log_once.cause(exc),
         )
         return None
+    log_once.recovered(
+        logger,
+        f"mcp-oauth:{tenant_id}/{server.name}",
+        "mcp server %s/%s: OAuth works again",
+        tenant_id,
+        server.name,
+    )
 
     return {
         "transport": "streamable_http",

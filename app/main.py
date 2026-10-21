@@ -69,11 +69,21 @@ if sys.platform == "win32":
 
 from app import __version__
 from app.brain.graph import active_checkpointer_name, get_graph, init_postgres_checkpointer
-from app.channels import admin, chat, vapi_llm, voice_live, webhooks
+from app.brain.warmup import keep_warm_loop
+from app.channels import (
+    admin,
+    chat,
+    legal,
+    vapi_llm,
+    voice_live,
+    webhooks,
+    whatsapp,
+    whatsapp_turns,
+)
 from app.channels.ratelimit import enforce_test_session_rate_limit
 from app.channels.security import is_ops_caller
-from app.channels.test_links import verify_test_token
-from app.channels.voice_page import render_voice_tester_page
+from app.channels.test_links import mint_test_token, verify_test_token
+from app.channels.voice_page import render_public_voice_page, render_voice_tester_page
 from app.config import REPO_ROOT, get_settings
 from app.db.checkpointer import close_postgres_pool
 from app.db.factory import get_store
@@ -166,7 +176,22 @@ async def lifespan(app: FastAPI):
     # Best-effort: swap onto a durable Postgres checkpointer if DATABASE_URL
     # is configured. Never fails the boot — see its docstring.
     await init_postgres_checkpointer()
+    # Keep every active bot's per-turn caches warm for the life of the
+    # process, refreshing ahead of their 5-minute TTLs. Before this, the first
+    # message after any 5-minute pause paid the full cold cost (~10s measured
+    # on WhatsApp, 2026-10-04) — and WhatsApp, unlike the widget, has no
+    # handshake to warm on. See app/brain/warmup.py::keep_warm_loop.
+    keep_warm_task: asyncio.Task | None = None
+    if settings.keep_warm_interval_seconds > 0:
+        keep_warm_task = asyncio.create_task(keep_warm_loop(settings.keep_warm_interval_seconds))
     yield
+    if keep_warm_task is not None:
+        keep_warm_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await keep_warm_task
+    # Before anything closes: an in-flight WhatsApp turn already gave Meta
+    # its 200, so Meta will never redeliver it — finish it or lose it.
+    await whatsapp_turns.drain(settings.whatsapp_shutdown_drain_seconds)
     if tenant_refresh_task is not None:
         tenant_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -223,6 +248,13 @@ app.include_router(webhooks.router)
 # router, there is no catch-all it could shadow, and a rejected handshake is
 # already indistinguishable from an unmounted path to any client.
 app.include_router(voice_live.router)
+# WhatsApp (Phase 9.5). Same gating as voice_live: WHATSAPP_ENABLED is checked
+# inside the routes (404 when off), and like every channel router it must be
+# registered before the admin SPA catch-all at the bottom of this file.
+app.include_router(whatsapp.router)
+# /privacy and /data-deletion — public, ungated: Meta won't publish the app
+# without them, and they describe the whole service, not just WhatsApp.
+app.include_router(legal.router)
 # Always mounted, unlike a naive "only include_router when ADMIN_ENABLED" —
 # a router has no clean "un-include" once added, which matters because every
 # test in the suite shares this one `app` object. ADMIN_ENABLED=false is
@@ -304,6 +336,13 @@ async def health(authenticated: bool = Depends(is_ops_caller)) -> dict:
         problems.append("mcp is enabled but langchain-mcp-adapters is not installed")
     if knowledge_status == "unavailable":
         problems.append("knowledge is enabled but SUPABASE_URL is unset")
+    whatsapp_status = _whatsapp_health(settings)
+    if whatsapp_status == "misconfigured":
+        # Production preflight refuses to boot like this; on any other box
+        # the webhook refuses every POST (it never accepts an unsigned one),
+        # so a bot's number silently stops answering. Per-bot token checks
+        # need Vault I/O and live in the admin WhatsApp status route instead.
+        problems.append("whatsapp is enabled but WHATSAPP_APP_SECRET or VERIFY_TOKEN is unset")
     repository = get_repository()
     if settings.tenant_source == "supabase" and getattr(repository, "degraded", False):
         # The phantom-edit mirror image: an edit landed in Supabase, the
@@ -323,6 +362,7 @@ async def health(authenticated: bool = Depends(is_ops_caller)) -> dict:
         "admin": "built" if admin_built else "missing",
         "mcp": mcp_status,
         "knowledge": knowledge_status,
+        "whatsapp": whatsapp_status,
         "problems": problems,
     }
     # env / llm_provider / model / the full tenant roster are operational
@@ -383,6 +423,16 @@ def _knowledge_health(settings) -> str:
         return "off"
     if not settings.supabase_url:
         return "unavailable"
+    return "ready"
+
+
+def _whatsapp_health(settings) -> str:
+    """`"off"` / `"ready"` / `"misconfigured"` (Phase 9.5). Config only — no
+    Vault or Graph API call, so a health probe stays free."""
+    if not settings.whatsapp_enabled:
+        return "off"
+    if not settings.whatsapp_app_secret or not settings.whatsapp_verify_token:
+        return "misconfigured"
     return "ready"
 
 
@@ -584,6 +634,53 @@ async def shared_bot_page(widget_key: str) -> HTMLResponse:
             heading=tenant.name,
             note="",
         )
+    )
+
+
+#: How long the voice credential embedded in a `/bot/{key}/voice` page lasts.
+#: Only the socket's opening handshake checks it (app/channels/voice_live.py),
+#: which happens the moment the page loads, so this just has to outlive a slow
+#: page load — a reload mints a fresh one. The session itself is bounded by
+#: `voice_max_session_seconds`, not by this.
+_PUBLIC_VOICE_TOKEN_TTL_SECONDS = 900
+
+
+@app.get("/bot/{widget_key}/voice", include_in_schema=False)
+async def shared_voice_page(widget_key: str) -> HTMLResponse:
+    """The public "Share voice agent" link — the voice twin of `/bot/{key}`.
+
+    The URL is permanent; the credential inside the page is not. Each load
+    mints a short-lived, LIVE-variant voice token server-side, so the socket
+    path (`/voice/live`) needs no second auth scheme — it already verifies
+    exactly this token shape for Test Voice. Refused unless the bot has
+    switched `channels.voice.public_link` on: see `VoiceChannelToggle` for
+    why that is off by default.
+    """
+    if not get_settings().voice_live_enabled:
+        raise HTTPException(status_code=404, detail="voice is turned off")
+    try:
+        tenant_id = resolve_tenant_id(widget_key=widget_key)
+    except TenantNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="unknown bot link") from exc
+
+    tenant = get_tenant_config(tenant_id)
+    try:
+        require_channel_enabled(tenant, "voice")
+    except ChannelDisabledError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not tenant.channels.voice.public_link:
+        raise HTTPException(status_code=404, detail="this bot has no public voice link")
+
+    token = mint_test_token(
+        tenant.tenant_id, mode="voice", variant="live", ttl_seconds=_PUBLIC_VOICE_TOKEN_TTL_SECONDS
+    )
+    return HTMLResponse(
+        render_public_voice_page(
+            tenant.name, token, greeting=tenant.opening_line, accent=tenant.chat.accent_color
+        ),
+        # The page carries a credential: a cached copy would hand the next
+        # visitor an expired (or someone else's) token.
+        headers={"Cache-Control": "no-store"},
     )
 
 

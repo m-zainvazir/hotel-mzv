@@ -21,6 +21,7 @@ already take.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from threading import RLock
@@ -58,15 +59,36 @@ async def availability_schedule_for(
     tenant: TenantConfig, *, refresh: bool = False
 ) -> AvailabilitySchedule | None:
     """This tenant's opening hours, or None if nothing can state them."""
+    if not tenant.has_calendar:
+        # No calendar is a real state (Phase 9.6), not a failure: there is no
+        # provider to ask. Asking anyway raised NotImplementedError and logged
+        # a WARNING per bot every cache cycle, from keep-warm alone.
+        return None
     fingerprint = _fingerprint(tenant)
     now = time.monotonic()
 
     if not refresh:
         with _lock:
             cached = _cache.get(tenant.tenant_id)
-        if cached and cached[0] == fingerprint and cached[1] > now:
+        if cached and cached[0] == fingerprint:
+            if cached[1] <= now:
+                # Stale-while-revalidate: an expired answer for the SAME
+                # config is served at once and refreshed in the background.
+                # Measured live: a cold Cal.com MCP schedule read is ~6.6s,
+                # all of it before the model's first token — paid on the
+                # first turn after every TTL expiry, i.e. mid-conversation
+                # after any pause. Opening hours a few minutes stale cost
+                # nothing; six seconds of dead air on a call costs the call.
+                # A config edit changes the fingerprint and still refetches
+                # synchronously, so the admin panel's next-turn promise holds.
+                _refresh_in_background(tenant)
             return cached[2]
 
+    return await _fetch(tenant, fingerprint)
+
+
+async def _fetch(tenant: TenantConfig, fingerprint: str) -> AvailabilitySchedule | None:
+    now = time.monotonic()
     schedule: AvailabilitySchedule | None = None
     try:
         schedule = await get_booking_provider(tenant).availability_schedule(tenant)
@@ -88,6 +110,24 @@ async def availability_schedule_for(
     with _lock:
         _cache[tenant.tenant_id] = (fingerprint, now + ttl, schedule)
     return schedule
+
+
+#: tenant_id -> the in-flight background refresh, so a burst of turns on a
+#: stale entry starts one fetch, not one each.
+_refreshing: dict[str, asyncio.Task] = {}
+
+
+def _refresh_in_background(tenant: TenantConfig) -> None:
+    with _lock:
+        running = _refreshing.get(tenant.tenant_id)
+        if running is not None and not running.done():
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(_fetch(tenant, _fingerprint(tenant)))
+        except RuntimeError:  # no running loop — nothing to schedule on
+            return
+        _refreshing[tenant.tenant_id] = task
+        task.add_done_callback(lambda _t, tid=tenant.tenant_id: _refreshing.pop(tid, None))
 
 
 async def business_hours_for(tenant: TenantConfig) -> str | None:
